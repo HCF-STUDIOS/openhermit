@@ -31,7 +31,7 @@
  *   first; ties broken by registration order.
  */
 
-import type { Message } from '@mariozechner/pi-ai';
+import type { Message } from '@earendil-works/pi-ai';
 import type { SessionType } from '@openhermit/protocol';
 
 // ─── Event payloads ────────────────────────────────────────────────────
@@ -377,9 +377,4 @@ export class AgentEventBus {
       else this.subscriptions.set(event, filtered);
     }
   }
-}
-
-/** Convenience type for plugin authors: a scoped subset of the bus. */
-export interface PluginEventApi {
-  on: AgentEventBus['on'];
 }
