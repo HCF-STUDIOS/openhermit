@@ -1,4 +1,4 @@
-import type { Agent, StreamFn } from '@mariozechner/pi-agent-core';
+import type { Agent, StreamFn } from '@earendil-works/pi-agent-core';
 import type { MessageParticipant, SessionStatus } from '@openhermit/protocol';
 import type { ApprovalRequestStore, AttachmentStorage, AttachmentStore, InternalStateStore, McpServerStore, PolicyStore, SandboxStore, SkillArtifactStore, SkillStore, ToolResultStore, UserRole } from '@openhermit/store';
 
@@ -7,6 +7,15 @@ import type { SessionDescriptor } from '../runtime.js';
 import type { ApprovalGate } from './approval-gate.js';
 import type { ReasoningTagStreamState, SpeakerTagStreamState } from './message-utils.js';
 import type { ModelErrorKind } from './user-facing-error.js';
+import type { TurnContext } from './turn-context.js';
+
+export interface SessionPrincipal {
+  userId?: string;
+  role?: UserRole;
+  name?: string;
+  channel?: string;
+  channelUserId?: string;
+}
 
 export interface RunnerSession extends SessionDescriptor {
   agent: Agent;
@@ -46,6 +55,10 @@ export interface RunnerSession extends SessionDescriptor {
    *  for this turn's LLM call(s) only, then overwritten at the next turn's
    *  `refreshAgentConfiguration`. Never persisted to session history. */
   currentTurnAdditionalInstruction?: string | undefined;
+  /** Per-turn facts (wall-clock time, group sender) snapshotted at turn start
+   *  and attached to the latest user message at request time only — kept out
+   *  of the system prompt so the prompt-cache prefix stays stable. */
+  currentTurnContext?: TurnContext | undefined;
   approvalGate: ApprovalGate;
   status: SessionStatus;
   messageCount: number;
@@ -60,6 +73,16 @@ export interface RunnerSession extends SessionDescriptor {
   resolvedUserName?: string;
   resolvedChannel?: string;
   resolvedChannelUserId?: string;
+  /** Identity of the authenticated caller that opened (or last reopened) the
+   *  session. Messages that carry no sender of their own run as this — never
+   *  as whichever per-message sender happened to run last. */
+  sessionPrincipal?: SessionPrincipal;
+  /** messageIds currently being accepted by `postMessage` (between the dedupe
+   *  check and the user-entry write), mapped to that original acceptance.
+   *  Checked/added synchronously before any await so two concurrent
+   *  re-deliveries of the same messageId can't both pass the DB-backed dedupe
+   *  check and trigger two turns; a duplicate awaits the original's outcome. */
+  inflightMessageIds?: Map<string, Promise<unknown>>;
   langfuseTurnContext?: LangfuseTurnContext;
   turnStartMs?: number;
   /** Per-turn inactivity watchdog. Armed at turn start, re-armed on every

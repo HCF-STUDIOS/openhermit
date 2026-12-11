@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict';
-import { promises as fs } from 'node:fs';
-import path from 'node:path';
 import { test } from 'node:test';
 
-import type { AssistantMessage, Model } from '@mariozechner/pi-ai';
+import { normalizeContext, type AssistantMessage, type Model } from '@earendil-works/pi-ai';
 
 import {
   createLangfuseClientFromEnv,
   createLangfuseTracedStreamFn,
-  loadEnvironmentFile,
   redactUntrustedSourceContent,
   type LangfuseClientLike,
   type LangfuseTraceLike,
 } from '../src/langfuse.js';
-import { createTempDir } from './helpers.js';
 
 test('redactUntrustedSourceContent: JSON "excerpt" field values are redacted', () => {
   // Extractor answers (and repair echoes of them) carry verbatim source
@@ -28,55 +24,6 @@ test('redactUntrustedSourceContent: JSON "excerpt" field values are redacted', (
   // Non-excerpt fields stay intact for observability.
   assert.ok(redacted.includes('"stance":"supports"'));
   assert.ok(redacted.includes('"note":"keep this"'));
-});
-
-test('loadEnvironmentFile reads .env values without overriding existing env', async (t) => {
-  const tempDir = await createTempDir(t, 'openhermit-langfuse-env-');
-  const envPath = path.join(tempDir, '.env');
-  const originalSecret = process.env.LANGFUSE_SECRET_KEY;
-  const originalPublic = process.env.LANGFUSE_PUBLIC_KEY;
-  const originalBaseUrl = process.env.LANGFUSE_BASE_URL;
-
-  process.env.LANGFUSE_SECRET_KEY = 'existing-secret';
-  delete process.env.LANGFUSE_PUBLIC_KEY;
-  delete process.env.LANGFUSE_BASE_URL;
-
-  t.after(() => {
-    if (originalSecret === undefined) {
-      delete process.env.LANGFUSE_SECRET_KEY;
-    } else {
-      process.env.LANGFUSE_SECRET_KEY = originalSecret;
-    }
-
-    if (originalPublic === undefined) {
-      delete process.env.LANGFUSE_PUBLIC_KEY;
-    } else {
-      process.env.LANGFUSE_PUBLIC_KEY = originalPublic;
-    }
-
-    if (originalBaseUrl === undefined) {
-      delete process.env.LANGFUSE_BASE_URL;
-    } else {
-      process.env.LANGFUSE_BASE_URL = originalBaseUrl;
-    }
-  });
-
-  await fs.writeFile(
-    envPath,
-    [
-      'LANGFUSE_SECRET_KEY=from-file-secret',
-      'LANGFUSE_PUBLIC_KEY="from-file-public"',
-      'LANGFUSE_BASE_URL=https://langfuse.example.com',
-    ].join('\n'),
-    'utf8',
-  );
-
-  const loaded = await loadEnvironmentFile(envPath);
-
-  assert.equal(loaded, 2);
-  assert.equal(process.env.LANGFUSE_SECRET_KEY, 'existing-secret');
-  assert.equal(process.env.LANGFUSE_PUBLIC_KEY, 'from-file-public');
-  assert.equal(process.env.LANGFUSE_BASE_URL, 'https://langfuse.example.com');
 });
 
 test('createLangfuseClientFromEnv requires both Langfuse keys', () => {
@@ -143,7 +90,7 @@ const runTracedStream = async (message: AssistantMessage) => {
   });
   const stream = await streamFn!(
     { id: message.model, provider: message.provider, api: 'openai-completions' } as Model<any>,
-    { messages: [] },
+    normalizeContext({ messages: [] }),
     undefined,
   );
   await stream.result();
@@ -261,7 +208,7 @@ test('the generation-create is flushed at start, before the stream completes', a
   });
   // Obtaining the stream runs the wrapper body (which fires the start flush)
   // but does NOT iterate or await result() — mirroring a request that then hangs.
-  await streamFn!(model, { messages: [] }, undefined);
+  await streamFn!(model, normalizeContext({ messages: [] }), undefined);
   // Give the fire-and-forget flush a microtask/macrotask to be invoked.
   await new Promise((r) => setTimeout(r, 0));
 
@@ -286,7 +233,7 @@ test('a stream that throws mid-iteration records the error even if result() is n
   const streamFn = createLangfuseTracedStreamFn(mock.langfuse, throwingBase, {
     currentTrace: mock.trace,
   });
-  const stream = await streamFn!(model, { messages: [] }, undefined);
+  const stream = await streamFn!(model, normalizeContext({ messages: [] }), undefined);
 
   await assert.rejects(async () => {
     for await (const _ of stream as AsyncIterable<unknown>) {

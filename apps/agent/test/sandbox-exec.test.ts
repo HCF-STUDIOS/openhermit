@@ -14,7 +14,7 @@ interface Recorder {
 function makeBackend(rec: Recorder): ExecBackend {
   return {
     id: 'default',
-    type: 'host',
+    type: 'docker',
     label: 'test',
     username: 'tester',
     agentHome: '/home/agent',
@@ -74,4 +74,55 @@ test('exec passes cwd through alongside the session env', async () => {
 
   assert.equal(rec.lastOpts?.cwd, '/home/agent/work');
   assert.equal(rec.lastOpts?.env?.OPENHERMIT_SESSION_ID, 'sess-9');
+});
+
+test('exec is hard-denied for guests even without a policy store', async () => {
+  const rec: Recorder = { ensured: 0, lastCommand: undefined, lastOpts: undefined };
+  const ctx = makeContext(rec, { sessionId: 'sess-g', agentId: 'agent-g', currentUserRole: 'guest' });
+  const tool = createSandboxExecTool(ctx);
+
+  await assert.rejects(
+    () => tool.execute('tc-1', { command: 'echo hi' }),
+    /exec is not available to guest users/,
+  );
+  // The guest block sits above the backend: nothing was ensured or executed.
+  assert.equal(rec.ensured, 0);
+  assert.equal(rec.lastCommand, undefined);
+});
+
+test('exec allows non-guest roles (owner) through the guest gate', async () => {
+  const rec: Recorder = { ensured: 0, lastCommand: undefined, lastOpts: undefined };
+  const ctx = makeContext(rec, { sessionId: 'sess-o', agentId: 'agent-o', currentUserRole: 'owner' });
+  const tool = createSandboxExecTool(ctx);
+  await tool.execute('tc-1', { command: 'echo hi' });
+
+  assert.equal(rec.ensured, 1);
+  assert.equal(rec.lastCommand, 'echo hi');
+});
+
+test('exec authorizes and runs the same normalized cwd', async () => {
+  const rec: Recorder = { ensured: 0, lastCommand: undefined, lastOpts: undefined };
+  const denyRow = {
+    effect: 'deny',
+    scope: { sandbox: 'default', command: '*', cwd: '/home/agent/secrets' },
+    grants: [{ type: 'any' }],
+  };
+  const ctx = makeContext(rec, {
+    agentId: 'agent-c',
+    currentUserId: 'usr-o',
+    currentUserRole: 'owner',
+    policyStore: { list: async () => [denyRow] } as never,
+  });
+  const tool = createSandboxExecTool(ctx);
+
+  // Both a dot-dot path and a relative path land in the denied directory,
+  // so policy must see them there (not as raw strings) and refuse.
+  for (const cwd of ['/home/agent/work/../secrets', 'secrets', './secrets/keys']) {
+    await assert.rejects(() => tool.execute('tc-1', { command: 'ls', cwd }), /Access denied/, cwd);
+  }
+  assert.equal(rec.lastCommand, undefined);
+
+  // An allowed cwd is executed exactly as it was evaluated.
+  await tool.execute('tc-1', { command: 'ls', cwd: 'work/./sub/../proj' });
+  assert.equal(rec.lastOpts?.cwd, '/home/agent/work/proj');
 });
