@@ -1,5 +1,5 @@
-import type { AgentMessage } from '@mariozechner/pi-agent-core';
-import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from '@mariozechner/pi-ai';
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from '@earendil-works/pi-ai';
 
 import { isAssistantMessage } from './message-utils.js';
 
@@ -38,10 +38,13 @@ export type ToolCallRisk =
   | 'TOOL_OUTCOME_UNKNOWN';
 
 /**
- * Known side-effect-free tools — a plain retry after an interrupt is safe. Any
- * tool NOT listed here (including every MCP/dynamic tool) is treated as
- * potentially mutating, because assuming an unknown tool is safe is the
- * dangerous default. Keep conservative: when in doubt, leave it off this list.
+ * Known side-effect-free BUILT-IN tools — a plain retry after an interrupt is
+ * safe. This exact-name allowlist is the ONLY path to `TOOL_NOT_STARTED`: any
+ * tool not listed here (every MCP/dynamic tool included) is treated as
+ * potentially mutating. There are deliberately no name-shape heuristics —
+ * `mcp__orders__search_and_delete` or `mcp__mail__mark_read` look read-only by
+ * name but are not. Keep conservative: when in doubt, leave it off this list
+ * (e.g. `skill_scan` rewrites the user-skill index, so it is excluded).
  */
 const READ_ONLY_TOOLS = new Set<string>([
   'approval_list',
@@ -62,25 +65,14 @@ const READ_ONLY_TOOLS = new Set<string>([
   'session_list',
   'session_read',
   'session_summary',
-  'skill_scan',
   'user_list',
   'web_fetch',
   'web_search',
 ]);
 
-/** Read-only name shapes, so a tool added later (or an MCP read tool) is graded
- *  safe without an explicit entry. Mutating verbs deliberately excluded. */
-const READ_ONLY_SUFFIXES = ['_list', '_read', '_get', '_stat', '_status', '_runs'];
-const READ_ONLY_PREFIXES = ['list_', 'read_', 'get_'];
-
 /** Grade an interrupted tool call by how risky a blind retry would be. */
 export const classifyToolCallRisk = (toolName: string): ToolCallRisk => {
-  const name = toolName.toLowerCase();
-  if (READ_ONLY_TOOLS.has(name)) return 'TOOL_NOT_STARTED';
-  if (READ_ONLY_SUFFIXES.some((s) => name.endsWith(s))) return 'TOOL_NOT_STARTED';
-  if (READ_ONLY_PREFIXES.some((p) => name.startsWith(p))) return 'TOOL_NOT_STARTED';
-  if (name.includes('search')) return 'TOOL_NOT_STARTED';
-  return 'TOOL_OUTCOME_UNKNOWN';
+  return READ_ONLY_TOOLS.has(toolName) ? 'TOOL_NOT_STARTED' : 'TOOL_OUTCOME_UNKNOWN';
 };
 
 const guidanceFor = (toolName: string, risk: ToolCallRisk): string => {

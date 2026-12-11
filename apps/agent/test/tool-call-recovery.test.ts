@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import type { AgentMessage } from '@mariozechner/pi-agent-core';
-import type { AssistantMessage, ToolResultMessage, UserMessage } from '@mariozechner/pi-ai';
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage, ToolResultMessage, UserMessage } from '@earendil-works/pi-ai';
 
 import {
   classifyToolCallRisk,
@@ -58,10 +58,19 @@ describe('classifyToolCallRisk', () => {
     assert.equal(classifyToolCallRisk('totally_unknown'), 'TOOL_OUTCOME_UNKNOWN');
   });
 
-  test('read-only name shapes are graded safe without an explicit entry', () => {
-    assert.equal(classifyToolCallRisk('widget_list'), 'TOOL_NOT_STARTED');
-    assert.equal(classifyToolCallRisk('get_widget'), 'TOOL_NOT_STARTED');
-    assert.equal(classifyToolCallRisk('thing_status'), 'TOOL_NOT_STARTED');
+  test('read-only-looking names outside the built-in allowlist are TOOL_OUTCOME_UNKNOWN', () => {
+    for (const name of [
+      'mcp__orders__search_and_delete',
+      'mcp__mail__mark_read',
+      'mcp__files__file_read',
+      'widget_list',
+      'get_widget',
+      'thing_status',
+      'skill_scan',
+      'FILE_READ',
+    ]) {
+      assert.equal(classifyToolCallRisk(name), 'TOOL_OUTCOME_UNKNOWN', name);
+    }
   });
 });
 
