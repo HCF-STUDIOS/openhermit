@@ -129,11 +129,26 @@ export interface TenkiExecBackendConfig {
   base_url?: string;
 }
 
+export interface FlooExecBackendConfig {
+  id?: string;
+  type: 'floo';
+  label?: string;
+  /** Floo app the sandbox is created under (created if missing). */
+  app_name?: string;
+  /** Registry image tag the sandbox disk starts from. */
+  image?: string;
+  username?: string;
+  agent_home?: string;
+  timeout_ms?: number;
+  api_url?: string;
+}
+
 export type ExecBackendConfig =
   | DockerExecBackendConfig
   | E2BExecBackendConfig
   | DaytonaExecBackendConfig
-  | TenkiExecBackendConfig;
+  | TenkiExecBackendConfig
+  | FlooExecBackendConfig;
 
 export interface ExecConfig {
   backends: ExecBackendConfig[];
