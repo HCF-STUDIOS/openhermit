@@ -2151,7 +2151,12 @@ export class AgentRunner implements SessionRuntime {
           },
           { supportsImageInput, log: (m) => console.warn(`[agent-runner] ${m}`) },
         );
-        await session.agent.prompt(createUserMessage(promptMessage, attachmentBlocks));
+        // The agent this turn runs on. The watchdog force-release can swap
+        // session.agent (and session.queue) while this turn's prompt() is
+        // still settling; a newer turn on the fresh agent then owns any
+        // pending overflow retry, so this stale turn must not consume it.
+        const turnAgent = session.agent;
+        await turnAgent.prompt(createUserMessage(promptMessage, attachmentBlocks));
         // Context-overflow recovery: when the turn failed because the prompt
         // exceeded the model's context window, the subscriber suppressed the
         // user-facing error and flagged a retry (while budget remained).
@@ -2159,14 +2164,14 @@ export class AgentRunner implements SessionRuntime {
         // second summary LLM call, which could itself overflow. The per-turn
         // retry budget bounds this loop; once spent, a further overflow is no
         // longer flagged and surfaces through the normal error path.
-        while (session.pendingContextOverflowRetry) {
+        while (session.agent === turnAgent && session.pendingContextOverflowRetry) {
           delete session.pendingContextOverflowRetry;
           this.recoverFromContextOverflow(session);
           session.contextOverflowRetryInFlight = true;
           try {
-            await session.agent.continue();
+            await turnAgent.continue();
           } finally {
-            delete session.contextOverflowRetryInFlight;
+            if (session.agent === turnAgent) delete session.contextOverflowRetryInFlight;
           }
         }
       } catch (error) {
@@ -4263,7 +4268,15 @@ export class AgentRunner implements SessionRuntime {
           // shrink-and-retry (driven in `run`) instead of surfacing a dead-end
           // "conversation too long" bubble. Once the budget is spent, fall
           // through to the normal error path below so the failure still shows.
-          if (errorKind === 'context_too_long' && session.contextOverflowRetriesRemaining > 0) {
+          // An aborted attempt (user interrupt, watchdog, tool-failure cap) is
+          // never retried, even if the provider ignored the cancellation and
+          // still answered with an overflow: continue() would mint a fresh
+          // abort signal and silently discard the abort.
+          if (
+            errorKind === 'context_too_long'
+            && session.contextOverflowRetriesRemaining > 0
+            && !session.agent.signal?.aborted
+          ) {
             session.contextOverflowRetriesRemaining -= 1;
             session.pendingContextOverflowRetry = true;
             this.logRuntime(

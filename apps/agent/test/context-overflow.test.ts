@@ -221,3 +221,17 @@ test('shrink: keeps the current turn user message when the cut lands in its tool
   assert.ok(out.length < messages.length, 'should shrink');
   assert.equal(role(out[out.length - 1]!), 'toolResult');
 });
+
+test('resolve: fractional falls back to default', () => {
+  assert.equal(
+    resolveContextOverflowMaxRetries({ [CONTEXT_OVERFLOW_MAX_RETRIES_ENV]: '2.5' }),
+    DEFAULT_CONTEXT_OVERFLOW_MAX_RETRIES,
+  );
+});
+
+test('resolve: unsafe huge integer falls back to default', () => {
+  assert.equal(
+    resolveContextOverflowMaxRetries({ [CONTEXT_OVERFLOW_MAX_RETRIES_ENV]: '1e20' }),
+    DEFAULT_CONTEXT_OVERFLOW_MAX_RETRIES,
+  );
+});

@@ -45,8 +45,10 @@ export const resolveContextOverflowMaxRetries = (
     return DEFAULT_CONTEXT_OVERFLOW_MAX_RETRIES;
   }
   const parsed = Number(raw);
-  // 0 (or negative) disables recovery; NaN falls back to the default.
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_CONTEXT_OVERFLOW_MAX_RETRIES;
+  // 0 disables recovery. Anything that is not a non-negative safe integer
+  // (negative, fractional, NaN, or so large that `-= 1` is a no-op and the
+  // budget never runs out) falls back to the default.
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_CONTEXT_OVERFLOW_MAX_RETRIES;
 };
 
 /** A failed/interrupted generation placeholder left at the tail of the live
