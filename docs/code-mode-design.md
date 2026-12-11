@@ -105,6 +105,13 @@ Code mode must not widen the trust boundary that `exec` already establishes.
   per-agent `ExecBackend` — the same place `exec` runs shell commands. It adds
   no new execution surface; an agent that can `exec` can already run arbitrary
   code. Code mode is ergonomics on top of that, not new privilege.
+- **Exec rules are never bypassed.** A program's commands are not visible to
+  the host as single strings (a Python `subprocess` call can run a binary an
+  exec rule blocks), so `run_code` cannot be checked per command. It is
+  fail-closed instead: it refuses to run on a sandbox where any `exec` rule
+  could deny, or hold for approval, a command for the calling principal
+  (`isExecUnrestricted` in `core/policy.ts`). Guests are hard-blocked, as for
+  `exec`.
 - **Tool calls re-enter the guarded path.** Every SDK tool call is dispatched by
   the host through `withApproval` + `evaluateAccess` (policy rows) + the hook
   bus — identical to a direct `toolCall`. A program cannot call a tool the model

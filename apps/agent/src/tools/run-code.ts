@@ -9,6 +9,9 @@ import {
   asTextContent,
   formatJson,
 } from './shared.js';
+import { buildPrincipal, isExecUnrestricted } from '../core/policy.js';
+
+import { ValidationError } from '@openhermit/shared';
 
 /**
  * Code mode (programmatic tool calling) — SCAFFOLD, off by default.
@@ -127,6 +130,12 @@ export const createRunCodeTool = (
     'single actions.',
   parameters: RunCodeParams,
   execute: async (toolCallId, args: RunCodeArgs) => {
+    // Same hard role block as `exec`: guests never get code execution, even
+    // if a policy row grants the tool.
+    if (context.currentUserRole === 'guest') {
+      throw new ValidationError('Access denied: run_code is not available to guest users.');
+    }
+
     if (!context.execBackendManager) {
       return {
         content: asTextContent(
@@ -144,6 +153,22 @@ export const createRunCodeTool = (
     }
 
     const backend = context.execBackendManager.get(args.alias);
+
+    // Code mode must not widen the `exec` trust boundary. The program's
+    // commands cannot be matched against exec rules one by one, so fail
+    // closed: refuse whenever any exec rule on this sandbox could deny, or
+    // hold for approval, a command for this principal.
+    if (context.policyStore && context.agentId) {
+      const execRows = await context.policyStore.list(context.agentId, 'exec');
+      const principal = buildPrincipal(context.agentId, context.currentUserId, context.currentUserRole);
+      if (!isExecUnrestricted(execRows, backend.id, principal)) {
+        throw new ValidationError(
+          `Access denied: run_code is disabled on sandbox ${backend.id} because exec ` +
+            'rules restrict commands there; use exec so each command is checked.',
+        );
+      }
+    }
+
     await backend.ensure();
     context.onExec?.();
 

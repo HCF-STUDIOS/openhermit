@@ -173,3 +173,57 @@ test('toolset: shape is well-formed', () => {
   assert.equal(ts.tools.length, 1);
   assert.equal(ts.tools[0]!.name, 'run_code');
 });
+
+// --- Exec-policy boundary -------------------------------------------------
+
+const execRow = (
+  effect: 'allow' | 'deny' | 'require_approval',
+  scope: Record<string, unknown>,
+  grants: unknown[] = [{ type: 'role', value: 'owner' }],
+) => ({ agentId: 'agent-1', resourceType: 'exec', resourceKey: String(scope.command), effect, grants, scope });
+
+const policyContext = (rows: ReturnType<typeof execRow>[], role: 'owner' | 'user' | 'guest' = 'owner') => {
+  const sink = { execs: [] as ExecCall[], writes: [] as { path: string; data: string }[] };
+  const ctx = makeContext(makeFakeBackend(sink), {
+    currentUserId: 'u-1',
+    currentUserRole: role,
+    policyStore: { list: async (_agentId: string, type: string) => (type === 'exec' ? rows : []) },
+  } as unknown as Partial<ToolContext>);
+  return { sink, tool: createRunCodeTool(ctx) };
+};
+
+test('run_code: refuses when an exec deny rule applies to the principal on this sandbox', async () => {
+  const { sink, tool } = policyContext([execRow('deny', { sandbox: 'sandbox-default', command: 'curl' })]);
+  await assert.rejects(tool.execute('c', { source: 'x', language: 'python' }), /run_code is disabled on sandbox sandbox-default/);
+  assert.equal(sink.execs.length, 0);
+  assert.equal(sink.writes.length, 0);
+});
+
+test('run_code: refuses when an exec rule requires approval (wildcard sandbox)', async () => {
+  const { sink, tool } = policyContext([execRow('require_approval', { sandbox: '*', command: '*' })]);
+  await assert.rejects(tool.execute('c', { source: 'x', language: 'python' }), /Access denied/);
+  assert.equal(sink.execs.length, 0);
+});
+
+test('run_code: refuses when an exec allow rule excludes the principal', async () => {
+  const { tool } = policyContext([
+    execRow('allow', { sandbox: 'sandbox-default', command: 'ls' }, [{ type: 'user', value: 'someone-else' }]),
+  ]);
+  await assert.rejects(tool.execute('c', { source: 'x', language: 'python' }), /Access denied/);
+});
+
+test('run_code: runs when exec rules do not restrict this principal or sandbox', async () => {
+  const { sink, tool } = policyContext([
+    execRow('deny', { sandbox: 'other-sandbox', command: '*' }),
+    execRow('deny', { sandbox: 'sandbox-default', command: 'curl' }, [{ type: 'role', value: 'user' }]),
+    execRow('allow', { sandbox: 'sandbox-default', command: '*' }),
+  ]);
+  await tool.execute('c', { source: 'x', language: 'python' });
+  assert.equal(sink.execs.length, 2);
+});
+
+test('run_code: guests are hard-blocked like exec', async () => {
+  const { sink, tool } = policyContext([], 'guest');
+  await assert.rejects(tool.execute('c', { source: 'x' }), /not available to guest users/);
+  assert.equal(sink.execs.length, 0);
+});

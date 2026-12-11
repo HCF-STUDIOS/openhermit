@@ -260,6 +260,33 @@ export const resolveExecMatches = (
   }));
 };
 
+/**
+ * Is `exec` unrestricted for this principal on this sandbox? True only when
+ * no exec row scoped to the sandbox could deny, or hold for approval, ANY
+ * command the principal might run there.
+ *
+ * Code mode (`run_code`) needs this because a program's commands are not
+ * visible to the host as single strings — a Python `subprocess` call can run
+ * a binary an exec rule would block — so per-command matching is impossible.
+ * Instead `run_code` is fail-closed: it runs only when exec itself would
+ * allow every command. A row restricts the principal when it applies to them
+ * with `deny` / `require_approval`, or when it is an `allow` row that excludes
+ * them (which `evaluateAccess` turns into a deny for matching commands).
+ */
+export const isExecUnrestricted = (
+  execRows: PolicyRow[],
+  sandbox: string,
+  principal: Principal,
+): boolean =>
+  !execRows.some((row) => {
+    const s = row.scope;
+    if (typeof s.sandbox !== 'string' || typeof s.command !== 'string') return false;
+    if (s.sandbox !== '*' && s.sandbox !== sandbox) return false;
+    const applies = canAccess(principal, row.grants as Grant[]);
+    const effect = (row.effect ?? 'allow') as PolicyEffect;
+    return effect === 'allow' ? !applies : applies;
+  });
+
 // ── MCP server policy ─────────────────────────────────────────────────
 
 /**
