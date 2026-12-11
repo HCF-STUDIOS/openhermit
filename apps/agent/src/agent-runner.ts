@@ -10,7 +10,7 @@ import {
   type AfterToolCallResult,
   type AgentEvent,
   type AgentMessage,
-} from '@mariozechner/pi-agent-core';
+} from '@earendil-works/pi-agent-core';
 
 type AfterToolCallHook = (
   ctx: AfterToolCallContext,
@@ -64,7 +64,6 @@ import {
   isAssistantMessage,
   isEmptyAssistantTurn,
   repairToolCallStructure,
-  downgradeImagesForTextModel,
   capImagePayloadBytes,
   stripEmptyAssistantTurns,
   stripLeadingSpeakerTag,
@@ -80,6 +79,8 @@ import {
   reasoningStreamUnclosedTag,
   serializeDetails,
 } from './agent-runner/message-utils.js';
+import { streamSimple } from '@earendil-works/pi-ai/compat';
+import { replaceConversation, replaceSystemHead, splitSystemMessages } from './agent-runner/system-message.js';
 import {
   createFallbackDescription,
 } from './session-utils.js';
@@ -95,6 +96,7 @@ import type { ModelErrorKind } from './agent-runner/user-facing-error.js';
 import { withAmikoTwinAttribution } from './agent-runner/amiko-attribution.js';
 import { withStreamIdleTimeout } from './agent-runner/stream-idle-timeout.js';
 import { withStreamRetry } from './agent-runner/stream-retry.js';
+import { attachTurnContextNote, formatTurnContextNote } from './agent-runner/turn-context.js';
 import {
   awaitTriggeredTurn,
   surfaceRunError,
@@ -157,6 +159,42 @@ const addUserIdToList = (existing: string[], userId: string | undefined): string
   if (!userId) return existing;
   return existing.includes(userId) ? existing : [...existing, userId];
 };
+
+/** Caller identity of one inbound message, captured at post time. */
+interface TurnCaller {
+  userId?: string;
+  role?: UserRole;
+  name?: string;
+  channel?: string;
+  channelUserId?: string;
+}
+
+/** Restore a captured caller onto the session's resolved* fields. Fields the
+ *  caller lacks are cleared, so a previous sender's identity never leaks into
+ *  this turn. */
+const applyTurnCaller = (session: RunnerSession, caller: TurnCaller): void => {
+  if (caller.userId) session.resolvedUserId = caller.userId; else delete session.resolvedUserId;
+  if (caller.role) session.resolvedUserRole = caller.role; else delete session.resolvedUserRole;
+  if (caller.name) session.resolvedUserName = caller.name; else delete session.resolvedUserName;
+  if (caller.channel) session.resolvedChannel = caller.channel; else delete session.resolvedChannel;
+  if (caller.channelUserId) session.resolvedChannelUserId = caller.channelUserId;
+  else delete session.resolvedChannelUserId;
+};
+
+/** Build a caller from a resolved identity, dropping empty fields. */
+const toTurnCaller = (identity: {
+  userId?: string | undefined;
+  role?: UserRole | undefined;
+  userName?: string | undefined;
+  channel?: string | undefined;
+  channelUserId?: string | undefined;
+}): TurnCaller => ({
+  ...(identity.userId ? { userId: identity.userId } : {}),
+  ...(identity.role ? { role: identity.role } : {}),
+  ...(identity.userName ? { name: identity.userName } : {}),
+  ...(identity.channel ? { channel: identity.channel } : {}),
+  ...(identity.channelUserId ? { channelUserId: identity.channelUserId } : {}),
+});
 
 /** Default per-turn inactivity watchdog budget (10 min). Far longer than any
  *  normal model stream gap, so it only trips on a genuinely wedged turn. */
@@ -225,6 +263,13 @@ export class AgentRunner implements SessionRuntime {
   private readonly scope: StoreScope;
 
   private readonly sessions = new Map<string, RunnerSession>();
+  /**
+   * In-flight openSession calls per session id. Opens of one id are
+   * serialized on this chain so two concurrent cold loads cannot each build
+   * a RunnerSession (each with its own messageId dedupe map, queue and
+   * Agent): the first creates it, later ones take the reopen branch.
+   */
+  private readonly openingSessions = new Map<string, Promise<unknown>>();
 
   /** Channel outbound adapters registered after startup (keyed by channel name). */
   private readonly channelOutbound = new Map<string, import('@openhermit/protocol').ChannelOutbound>();
@@ -915,6 +960,23 @@ export class AgentRunner implements SessionRuntime {
   }
 
   async openSession(spec: SessionSpec, caller?: Caller): Promise<SessionDescriptor> {
+    const sessionId = spec.sessionId;
+    const previous = this.openingSessions.get(sessionId);
+    const opening = (async () => {
+      if (previous) await previous.catch(() => undefined);
+      return this.openSessionSerialized(spec, caller);
+    })();
+    this.openingSessions.set(sessionId, opening);
+    try {
+      return await opening;
+    } finally {
+      if (this.openingSessions.get(sessionId) === opening) {
+        this.openingSessions.delete(sessionId);
+      }
+    }
+  }
+
+  private async openSessionSerialized(spec: SessionSpec, caller?: Caller): Promise<SessionDescriptor> {
     const existing = this.sessions.get(spec.sessionId);
     const now = new Date().toISOString();
 
@@ -948,6 +1010,14 @@ export class AgentRunner implements SessionRuntime {
         throw new NotFoundError(`Session not found: ${spec.sessionId}`);
       }
 
+      // The principal is the identity of the authenticated caller that
+      // (re)opened the session. Messages without a sender of their own run as
+      // it; per-message senders never change it.
+      if (userId) {
+        existing.sessionPrincipal = toTurnCaller({
+          userId, role, userName, channel: reChannel, channelUserId: reChannelUserId,
+        });
+      }
       if (userId) existing.resolvedUserId = userId;
       if (role) existing.resolvedUserRole = role;
       if (userName) existing.resolvedUserName = userName;
@@ -1087,6 +1157,13 @@ export class AgentRunner implements SessionRuntime {
       ...(resolvedUserName ? { resolvedUserName } : {}),
       ...(resolvedChannel ? { resolvedChannel } : {}),
       ...(resolvedChannelUserId ? { resolvedChannelUserId } : {}),
+      sessionPrincipal: toTurnCaller({
+        userId: resolvedUserId,
+        role: resolvedUserRole,
+        userName: resolvedUserName,
+        channel: resolvedChannel,
+        channelUserId: resolvedChannelUserId,
+      }),
       ...(langfuseTurnContext ? { langfuseTurnContext } : {}),
     };
 
@@ -1154,6 +1231,10 @@ export class AgentRunner implements SessionRuntime {
    * NotFoundError when no persisted row exists either.
    */
   async ensureSessionLoaded(sessionId: string, caller?: Caller): Promise<void> {
+    // A concurrent cold load of the same session may be in flight: wait for
+    // it rather than building a second RunnerSession alongside it.
+    const pending = this.openingSessions.get(sessionId);
+    if (pending) await pending.catch(() => undefined);
     if (this.sessions.has(sessionId)) return;
     const persisted = await this.store.sessions.get(this.scope, sessionId);
     if (!persisted) {
@@ -1618,7 +1699,9 @@ export class AgentRunner implements SessionRuntime {
     // Snapshot the transcript from the wedged agent (authoritative + matches
     // what a DB resume would rebuild); the hung turn produced no assistant
     // reply, so nothing is lost.
-    const previousMessages = session.agent.state.messages.slice();
+    // The fresh agent already carries its own system head; carry over only
+    // the conversation.
+    const previousMessages = splitSystemMessages(session.agent.state.messages).conversation;
 
     const freshAgent = await this.createAgent(
       session.spec,
@@ -1775,6 +1858,51 @@ export class AgentRunner implements SessionRuntime {
     // or trigger a second turn. Without this, a retried command (e.g. a trading
     // order) would execute twice. Mirrors appendMessage's dedup; the check runs
     // before any session mutation so a duplicate leaves no trace.
+    //
+    // The DB lookup alone is racy: two concurrent re-deliveries can both miss
+    // it before either writes the user entry. So we first claim the messageId
+    // in an in-memory in-flight map — checked and added synchronously, before
+    // any await — and release it once the entry is persisted (or we bail).
+    //
+    // A duplicate that hits the claim waits for the original's outcome rather
+    // than answering "not triggered" while it is still unknown: if the
+    // original fails, the duplicate fails the same way so the sender knows to
+    // retry instead of treating the message as accepted.
+    const inflightId = message.messageId;
+    if (!inflightId) {
+      return this.postMessageClaimed(session, sessionId, message);
+    }
+    const inflight = (session.inflightMessageIds ??= new Map<string, Promise<unknown>>());
+    const original = inflight.get(inflightId);
+    if (original) {
+      await original;
+      return { sessionId, messageId: inflightId, triggered: false };
+    }
+    const accepted = this.postMessageClaimed(session, sessionId, message);
+    inflight.set(inflightId, accepted);
+    try {
+      return await accepted;
+    } finally {
+      if (inflight.get(inflightId) === accepted) inflight.delete(inflightId);
+    }
+  }
+
+  private async postMessageClaimed(
+    session: RunnerSession,
+    sessionId: string,
+    message: SessionMessage,
+  ): Promise<{ sessionId: string; messageId?: string; triggered: boolean }> {
+    // This message's caller identity comes only from the message itself:
+    //  - with a sender: that sender, resolved below. A sender that doesn't
+    //    resolve (non-member on a protected/private agent) is rejected — it
+    //    never falls back to another identity.
+    //  - without one: the session principal, i.e. the authenticated caller
+    //    that opened the session (gateway user/channel callers always attach
+    //    a sender; only admin and internal posts such as schedules omit it).
+    // session.resolved* is NOT consulted: it is shared by every concurrent
+    // post and reflects whichever sender ran last.
+    let turnCaller: TurnCaller = message.sender ? {} : { ...(session.sessionPrincipal ?? {}) };
+
     if (message.messageId) {
       const existingEntryId = await this.store.messages.findEntryIdByMessageId(
         this.scope, session.spec.sessionId, message.messageId,
@@ -1784,14 +1912,28 @@ export class AgentRunner implements SessionRuntime {
       }
     }
 
+    // Resolve the sender before touching any session state, so a rejected
+    // sender leaves the session exactly as it was.
+    if (message.sender) {
+      const resolved = await this.resolveMessageSender(message.sender, new Date().toISOString());
+      if (!resolved.userId) {
+        throw new NotFoundError(`Session not found: ${sessionId}`);
+      }
+      turnCaller = toTurnCaller({
+        ...resolved,
+        channel: message.sender.channel,
+        channelUserId: message.sender.channelUserId,
+      });
+    }
+
     // Plugin transform hook — plugins may rewrite (or scrub) the
     // incoming text before it lands in the session log.
     const transformed = await this.bus.transform('session.message.received@v1', {
       agentId: this.scope.agentId,
       sessionId,
       text: message.text,
-      ...(session.resolvedUserId ? { senderUserId: session.resolvedUserId } : {}),
-      ...(session.resolvedUserRole ? { senderRole: session.resolvedUserRole } : {}),
+      ...(turnCaller.userId ? { senderUserId: turnCaller.userId } : {}),
+      ...(turnCaller.role ? { senderRole: turnCaller.role } : {}),
       ...(message.sender?.channel ? { senderChannel: message.sender.channel } : {}),
       ...(message.metadata ? { metadata: message.metadata } : {}),
     });
@@ -1828,33 +1970,19 @@ export class AgentRunner implements SessionRuntime {
     }
     session.lastMessagePreview = message.text;
 
-    // Per-message sender resolution (for group sessions or any message with sender info)
-    let messageUserId = session.resolvedUserId;
-    if (message.sender) {
-      const now = new Date().toISOString();
-      // Track the raw channel identity of THIS message's sender. The toolset
-      // is rebuilt every turn (refreshAgentConfiguration) from these fields,
-      // so caller-scoped tools (e.g. identity_link_*) must reflect who sent
-      // the current message — not whoever opened the session. Matters in
-      // group sessions where a later, different sender joins, and for external
-      // channels (e.g. amiko) whose per-session id can't be derived.
-      if (message.sender.channel) session.resolvedChannel = message.sender.channel;
-      if (message.sender.channelUserId) session.resolvedChannelUserId = message.sender.channelUserId;
-      const resolved = await this.resolveMessageSender(message.sender, now);
-      if (resolved.userId) {
-        messageUserId = resolved.userId;
-        // Update session's current user so system prompt reflects the latest sender
-        session.resolvedUserId = resolved.userId;
-        if (resolved.role) session.resolvedUserRole = resolved.role;
-        if (resolved.userName) session.resolvedUserName = resolved.userName;
-        session.userIds = addUserIdToList(session.userIds, resolved.userId);
-      }
+    // Mirror this message's caller onto the shared session fields (persisted
+    // index, idle-time prompt). The turn itself re-applies `turnCaller` when it
+    // runs, so a later post overwriting these can't change this turn's role.
+    if (message.sender && turnCaller.userId) {
+      applyTurnCaller(session, turnCaller);
+      session.userIds = addUserIdToList(session.userIds, turnCaller.userId);
     }
 
     await this.persistSessionIndex(session);
 
     const receivedAt = new Date().toISOString();
-    const messageUserName = session.resolvedUserName;
+    const messageUserId = turnCaller.userId;
+    const messageUserName = turnCaller.name;
     await this.queueSideEffect(session, async () => {
       await this.store.messages.appendLogEntry(this.scope, session.spec.sessionId, {
         ts: receivedAt,
@@ -1919,6 +2047,19 @@ export class AgentRunner implements SessionRuntime {
       : message.text;
     const promptMessage = { ...message, text: promptText };
 
+    // `run` may be queued behind an in-flight turn, by which time a later
+    // message (possibly from a different user with a different role) can have
+    // overwritten the session's resolved* fields. The turn executes with ITS
+    // OWN sender's role/tools/approval (turnCaller, built above from
+    // message-local values) — never the next poster's.
+    const turnSender = isGroup && turnCaller.userId
+      ? {
+          userId: turnCaller.userId,
+          name: turnCaller.name,
+          role: turnCaller.role,
+        }
+      : undefined;
+
     const run = async (): Promise<void> => {
       try {
         // Per-turn system-prompt steering. Set BEFORE refreshAgentConfiguration
@@ -1926,7 +2067,14 @@ export class AgentRunner implements SessionRuntime {
         // reset every turn (to the new message's value, or undefined). Never
         // persisted to history, so it doesn't accumulate on stored messages.
         session.currentTurnAdditionalInstruction = message.additionalInstruction;
-        await this.refreshAgentConfiguration(session);
+        // Time + group sender for this turn, snapshotted once so every LLM call
+        // in the turn's tool loop sends identical bytes (see turn-context.ts).
+        session.currentTurnContext = { at: new Date(), sender: turnSender };
+        // Restore this message's sender onto the session for the duration of
+        // the turn, so anything else reading session.resolved* mid-turn
+        // (approval, rebuilds, plugins) sees the right caller.
+        applyTurnCaller(session, turnCaller);
+        await this.refreshAgentConfiguration(session, turnCaller);
         // Snapshot this turn's roster
         session.turnGroupParticipants = message.participants ?? undefined;
         session.latestAssistantText = undefined;
@@ -3176,7 +3324,7 @@ export class AgentRunner implements SessionRuntime {
         thinkingLevel,
       },
       sessionId: input.agentSessionId,
-      ...(streamFn ? { streamFn } : {}),
+      streamFn: streamFn ?? streamSimple,
       getApiKey: (provider) => this.resolveApiKey(provider),
       transformContext: (messages, signal) =>
         this.transformContext(
@@ -3194,12 +3342,21 @@ export class AgentRunner implements SessionRuntime {
     });
   }
 
-  private async refreshAgentConfiguration(session: RunnerSession): Promise<void> {
+  private async refreshAgentConfiguration(
+    session: RunnerSession,
+    caller: TurnCaller = {
+      ...(session.resolvedUserId ? { userId: session.resolvedUserId } : {}),
+      ...(session.resolvedUserRole ? { role: session.resolvedUserRole } : {}),
+      ...(session.resolvedUserName ? { name: session.resolvedUserName } : {}),
+      ...(session.resolvedChannel ? { channel: session.resolvedChannel } : {}),
+      ...(session.resolvedChannelUserId ? { channelUserId: session.resolvedChannelUserId } : {}),
+    },
+  ): Promise<void> {
     await this.options.security.load();
     const config = await this.options.security.readConfig();
     this.ensureProviderApiKey(config.model.provider);
 
-    const isOwnerInteractive = session.spec.source.interactive && session.resolvedUserRole === 'owner';
+    const isOwnerInteractive = session.spec.source.interactive && caller.role === 'owner';
     const approvalCallback = isOwnerInteractive
       ? this.makeApprovalCallback(session.spec.sessionId, session.approvalGate)
       : undefined;
@@ -3210,11 +3367,11 @@ export class AgentRunner implements SessionRuntime {
       contextSessionId: session.spec.sessionId,
       ...(approvalCallback ? { approvalCallback } : {}),
       onToolCall: this.makeToolCallCallback(session),
-      ...(session.resolvedUserRole ? { userRole: session.resolvedUserRole } : {}),
-      ...(session.resolvedUserId ? { userId: session.resolvedUserId } : {}),
-      ...(session.resolvedUserName ? { userName: session.resolvedUserName } : {}),
-      ...(session.resolvedChannel ? { channel: session.resolvedChannel } : {}),
-      ...(session.resolvedChannelUserId ? { channelUserId: session.resolvedChannelUserId } : {}),
+      ...(caller.role ? { userRole: caller.role } : {}),
+      ...(caller.userId ? { userId: caller.userId } : {}),
+      ...(caller.name ? { userName: caller.name } : {}),
+      ...(caller.channel ? { channel: caller.channel } : {}),
+      ...(caller.channelUserId ? { channelUserId: caller.channelUserId } : {}),
       ...(session.spec.source.type ? { sessionType: session.spec.source.type } : {}),
       sourceKind: session.spec.source.kind,
       ...(session.spec.customInstruction ? { customInstruction: session.spec.customInstruction } : {}),
@@ -3225,8 +3382,8 @@ export class AgentRunner implements SessionRuntime {
         : {}),
     });
     session.agent.state.model = resolveModel(config);
-    session.agent.state.systemPrompt = refreshedAgent.state.systemPrompt;
     session.agent.state.tools = refreshedAgent.state.tools;
+    replaceSystemHead(session.agent.state.messages, refreshedAgent.state.messages);
     session.agent.sessionId = session.spec.sessionId;
   }
 
@@ -3240,12 +3397,6 @@ export class AgentRunner implements SessionRuntime {
     sessionId: string,
     targetModel?: { provider: string; api: string; modelId: string; supportsImageInput?: boolean },
   ): Promise<AgentMessage[]> {
-    // Some providers (DeepSeek thinking models) reject any historical
-    // tool-use assistant turn that lacks reasoning_content. When the
-    // session has turns generated by other providers (e.g. Kimi via
-    // OpenRouter), we fabricate a minimal placeholder so the request
-    // is accepted and the conversation can continue.
-    const requiresReasoningContent = targetModel?.provider === 'deepseek';
     const { compactionSummary, entries } =
       await this.store.messages.listSessionEntriesSinceLastCompaction(this.scope, sessionId);
 
@@ -3264,7 +3415,7 @@ export class AgentRunner implements SessionRuntime {
     }
 
     // Track the last assistant message so tool_call entries can be appended to it.
-    let lastAssistant: import('@mariozechner/pi-ai').AssistantMessage | null = null;
+    let lastAssistant: import('@earendil-works/pi-ai').AssistantMessage | null = null;
 
     // To prevent post-resume payload blowups (observed at 773K input
     // tokens on a session that had accumulated several image uploads),
@@ -3349,7 +3500,7 @@ export class AgentRunner implements SessionRuntime {
       }
 
       if (entry.role === 'assistant' && typeof entry.content === 'string') {
-        const content: import('@mariozechner/pi-ai').AssistantMessage['content'] = [];
+        const content: import('@earendil-works/pi-ai').AssistantMessage['content'] = [];
         const hasThinking = typeof entry.thinking === 'string' && entry.thinking.length > 0;
         if (hasThinking) {
           const thinkingBlock: { type: 'thinking'; thinking: string; thinkingSignature?: string } = {
@@ -3359,19 +3510,27 @@ export class AgentRunner implements SessionRuntime {
           if (typeof entry.thinkingSignature === 'string' && entry.thinkingSignature) {
             thinkingBlock.thinkingSignature = entry.thinkingSignature;
           }
-          content.push(thinkingBlock as import('@mariozechner/pi-ai').AssistantMessage['content'][number]);
+          content.push(thinkingBlock as import('@earendil-works/pi-ai').AssistantMessage['content'][number]);
         }
         if (entry.content) {
           content.push({ type: 'text', text: entry.content });
         }
+        const provider = typeof entry.provider === 'string' ? entry.provider : 'anthropic';
+        const model = typeof entry.model === 'string' ? entry.model : 'unknown';
+        // The wire api isn't persisted. A turn generated by the active model
+        // gets the active api so pi-ai treats it as same-model and replays its
+        // thinking (signatures, DeepSeek reasoning_content); turns from other
+        // models stay cross-model and pi-ai drops their thinking itself.
+        const isActiveModel =
+          !!targetModel && provider === targetModel.provider && model === targetModel.modelId;
         lastAssistant = {
           role: 'assistant',
           content,
-          api: 'anthropic-messages',
-          provider: typeof entry.provider === 'string' ? entry.provider : 'anthropic',
-          model: typeof entry.model === 'string' ? entry.model : 'unknown',
-          usage: (entry.usage as import('@mariozechner/pi-ai').Usage) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-          stopReason: (typeof entry.stopReason === 'string' ? entry.stopReason : 'stop') as import('@mariozechner/pi-ai').StopReason,
+          api: isActiveModel ? targetModel!.api : 'anthropic-messages',
+          provider,
+          model,
+          usage: (entry.usage as import('@earendil-works/pi-ai').Usage) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: (typeof entry.stopReason === 'string' ? entry.stopReason : 'stop') as import('@earendil-works/pi-ai').StopReason,
           timestamp: ts,
         };
         messages.push(lastAssistant);
@@ -3379,11 +3538,11 @@ export class AgentRunner implements SessionRuntime {
       }
 
       if (entry.role === 'tool_call') {
-        const toolCall: import('@mariozechner/pi-ai').ToolCall = {
+        const toolCall: import('@earendil-works/pi-ai').ToolCall = {
           type: 'toolCall',
           id: typeof entry.toolCallId === 'string' ? entry.toolCallId : '',
           name: typeof entry.name === 'string' ? entry.name : 'unknown',
-          arguments: (entry.args as Record<string, unknown>) ?? {},
+          arguments: (entry.args as import('@earendil-works/pi-ai').JsonObject) ?? {},
         };
         if (lastAssistant) {
           lastAssistant.content.push(toolCall);
@@ -3426,43 +3585,6 @@ export class AgentRunner implements SessionRuntime {
       }
     }
 
-    // Post-pass: ensure every assistant turn that ends up carrying a tool
-    // call also has a thinking block with a `reasoning_content` signature,
-    // so providers that mandate it (DeepSeek thinking models) don't 400 on
-    // historical turns generated by other models. We have to do this after
-    // the main loop because tool_call entries get appended onto an earlier
-    // assistant retroactively (and the orphan-tool_call branch fabricates
-    // its own assistants without thinking).
-    // pi-ai's transform-messages.js converts thinking blocks to plain text
-    // for any assistant whose provider/api/model don't match the active
-    // model (isSameModel === false). Our resumed messages have api hardcoded
-    // to 'anthropic-messages' and historical provider/model strings, so
-    // thinking signatures get stripped before convertMessages can write
-    // reasoning_content. When the active model needs reasoning_content, we
-    // (a) inject a placeholder thinking block on assistants that have
-    // tool_calls but no thinking, and (b) rewrite every assistant's
-    // provider/api/model identity to match the active model so pi-ai sees
-    // them as same-model and preserves the thinking blocks intact.
-    if (requiresReasoningContent && targetModel) {
-      for (const msg of messages) {
-        if (msg.role !== 'assistant') continue;
-        const hasToolCall = msg.content.some((b) => b.type === 'toolCall');
-        const hasThinking = msg.content.some((b) => b.type === 'thinking');
-        if (hasToolCall && !hasThinking) {
-          msg.content.unshift({
-            type: 'thinking',
-            thinking: '(prior turn was generated by a different model; original reasoning unavailable)',
-            thinkingSignature: 'reasoning_content',
-          } as import('@mariozechner/pi-ai').AssistantMessage['content'][number]);
-        }
-        // Rewrite identity so pi-ai treats this turn as same-model and
-        // doesn't strip thinking signatures during transform-messages.
-        (msg as { provider?: string }).provider = targetModel.provider;
-        (msg as { api?: string }).api = targetModel.api;
-        (msg as { model?: string }).model = targetModel.modelId;
-      }
-    }
-
     // Post-pass: ensure every toolResult has a matching toolCall in a
     // preceding assistant message.  Orphaned tool_results can appear when
     // a policy-based require_approval wrapper returned early before the
@@ -3478,17 +3600,17 @@ export class AgentRunner implements SessionRuntime {
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i]!;
       if (msg.role !== 'toolResult') continue;
-      const tr = msg as import('@mariozechner/pi-ai').ToolResultMessage;
+      const tr = msg as import('@earendil-works/pi-ai').ToolResultMessage;
       if (knownToolCallIds.has(tr.toolCallId)) continue;
       // Find or create a preceding assistant message to attach the synthetic toolCall.
-      let target: import('@mariozechner/pi-ai').AssistantMessage | undefined;
+      let target: import('@earendil-works/pi-ai').AssistantMessage | undefined;
       for (let j = i - 1; j >= 0; j--) {
         if (messages[j]!.role === 'assistant') {
-          target = messages[j] as import('@mariozechner/pi-ai').AssistantMessage;
+          target = messages[j] as import('@earendil-works/pi-ai').AssistantMessage;
           break;
         }
       }
-      const syntheticToolCall: import('@mariozechner/pi-ai').ToolCall = {
+      const syntheticToolCall: import('@earendil-works/pi-ai').ToolCall = {
         type: 'toolCall',
         id: tr.toolCallId,
         name: tr.toolName,
@@ -3498,7 +3620,7 @@ export class AgentRunner implements SessionRuntime {
         target.content.push(syntheticToolCall);
         if (target.stopReason !== 'toolUse') target.stopReason = 'toolUse';
       } else {
-        const syntheticAssistant: import('@mariozechner/pi-ai').AssistantMessage = {
+        const syntheticAssistant: import('@earendil-works/pi-ai').AssistantMessage = {
           role: 'assistant',
           content: [syntheticToolCall],
           api: 'anthropic-messages',
@@ -3524,10 +3646,15 @@ export class AgentRunner implements SessionRuntime {
 
   private async transformContext(
     sessionId: string,
-    messages: AgentMessage[],
+    transcript: AgentMessage[],
     _signal?: AbortSignal,
     isMainSessionAgent = false,
   ): Promise<AgentMessage[]> {
+    // The leading system message (prompt + tool declarations) is not part of
+    // the conversation: everything below — resumption, compaction, the
+    // provider wire-shape repairs — works on the conversation only, and the
+    // system messages are re-attached unchanged on return.
+    const { system: systemMessages, conversation: messages } = splitSystemMessages(transcript);
     const config = await this.options.security.readConfig();
     const sessionWorking =
       (await this.store.messages.getSessionWorkingMemory(this.scope, sessionId)) ?? '';
@@ -3580,8 +3707,7 @@ export class AgentRunner implements SessionRuntime {
       // by postMessage before agent.prompt), matching pi-ai's single seeded
       // message, so this replaces rather than duplicates it.
       if (restoredMessages.length > 0) {
-        session.agent.state.messages.length = 0;
-        session.agent.state.messages.push(...restoredMessages);
+        replaceConversation(session.agent.state.messages, restoredMessages);
       }
     }
 
@@ -3717,9 +3843,7 @@ export class AgentRunner implements SessionRuntime {
     if (isMainSessionAgent && compactionAccepted && !rolling) {
       const liveState = this.sessions.get(sessionId)?.agent.state.messages;
       if (liveState) {
-        const core = finalMessages.slice(contextBlocks.length);
-        liveState.length = 0;
-        liveState.push(...core);
+        replaceConversation(liveState, finalMessages.slice(contextBlocks.length));
       }
     }
 
@@ -3735,29 +3859,12 @@ export class AgentRunner implements SessionRuntime {
     // next turn with no DB surgery.
     finalMessages = repairToolCallStructure(finalMessages);
 
-    // Text-only models (e.g. MiniMax-M3) reject any request carrying an image
-    // content block — MiniMax 400s with `invalid params (2013)`. Images can
-    // enter a live session mid-turn via a tool result (`attachment_fetch` in
-    // image mode, a `doc_read` image page), a path the attachment-prepare
-    // downgrade never covers, so strip every image block down to a text
-    // placeholder here when the target model can't see images. REQUEST-ONLY
-    // (applied after the live-state write-back, like normalizeMessageAlternation):
-    // the stored history keeps the image bytes, so this also auto-unwedges a
-    // session that already baked an image into its persisted history — no DB
-    // surgery needed — and full fidelity returns if the agent moves back to a
-    // multimodal model.
-    const modelInputs = (model as { input?: string[] }).input;
-    const supportsImageInput = Array.isArray(modelInputs)
-      ? modelInputs.includes('image')
-      : true;
-    finalMessages = downgradeImagesForTextModel(finalMessages, supportsImageInput);
-
     // Bound the inlined image payload for vision-capable models. A single
     // `attachment_fetch`/`doc_read` image is 3-5 MB of base64, and several in
     // the active window stack into a body the upstream rejects with `413
     // Payload Too Large` (amiko/DeepSeek-Flash surfaces this to us as a `500
     // Internal server error` → the user sees "model temporarily unavailable").
-    // `downgradeImagesForTextModel` above only helps text-only models and
+    // pi-ai's own image downgrade (transformMessages) only helps text-only models and
     // `truncateToolResults` only measures text blocks, so image blocks from the
     // tool-result route escape both — this keeps the most-recent image(s) and
     // downgrades older ones to a re-fetchable reference. Request-only, like the
@@ -3770,6 +3877,15 @@ export class AgentRunner implements SessionRuntime {
       finalMessages,
       Number.isFinite(imagePayloadCap) ? imagePayloadCap : undefined,
     );
+
+    // Per-turn time / group sender, kept out of the system prompt so the
+    // prompt-cache prefix (system prompt + history) stays byte-stable across
+    // turns. Request-only like the guards above; main agent only (side agents
+    // share contextSessionId but aren't answering the user's turn).
+    const turnContext = isMainSessionAgent ? session?.currentTurnContext : undefined;
+    if (turnContext) {
+      finalMessages = attachTurnContextNote(finalMessages, formatTurnContextNote(turnContext));
+    }
 
     if (AgentRunner.DEBUG) {
       const budget = getContextCompactionMaxTokens(config, {
@@ -3793,7 +3909,7 @@ export class AgentRunner implements SessionRuntime {
       );
     }
 
-    return finalMessages;
+    return [...systemMessages, ...finalMessages];
   }
 
   private async createCompactionAgent(sessionId: string, config: AgentConfig): Promise<Agent> {
@@ -3805,6 +3921,13 @@ export class AgentRunner implements SessionRuntime {
           }),
         }
       : undefined;
+
+    // v4: the compaction trace carries no later trace-level output and the
+    // summary agent is transient with no natural close hook. End the root span
+    // now so the trace is exported under the OpenTelemetry SDK (which only emits
+    // a span once it ends); child generations created during the summary turn
+    // still attach to this trace via the retained span context.
+    langfuseTurnContext?.currentTrace?.end?.();
 
     return this.createConfiguredAgent({
       config,
@@ -3847,6 +3970,10 @@ export class AgentRunner implements SessionRuntime {
     }
 
     const apiKey = this.resolveApiKey(providerName);
+    if (providerName === 'keenable') {
+      // Keenable works without a key (keyless public endpoints).
+      return createWebProvider('keenable', apiKey);
+    }
     if (!apiKey) {
       this.logRuntime(`web provider "${providerName}" skipped: no API key found`);
       return undefined;
@@ -4435,6 +4562,9 @@ export class AgentRunner implements SessionRuntime {
         type: 'error',
         sessionId: session.spec.sessionId,
         message: buildUserFacingModelError(message, session.currentTurnUserText),
+        // Same `kind` contract as the stream/model error paths, so consumers
+        // can render e.g. a missing-key failure as an auth problem.
+        kind: classifyModelError(message),
       });
       await this.events.publish({
         type: 'agent_end',

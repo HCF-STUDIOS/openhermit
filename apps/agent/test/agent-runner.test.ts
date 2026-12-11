@@ -6,18 +6,21 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 
-import type { StreamFn } from '@mariozechner/pi-agent-core';
+import type { StreamFn } from '@earendil-works/pi-agent-core';
 import {
+  getCurrentSystemPrompt,
+  getCurrentTools,
   createAssistantMessageEventStream,
   type AssistantMessage,
   type Context,
   type ToolCall,
   type Usage,
-} from '@mariozechner/pi-ai';
+} from '@earendil-works/pi-ai';
 
 import type { SessionAttachment } from '@openhermit/protocol';
 
 import { AgentRunner } from '../src/agent-runner.js';
+import { FALLBACK_DEFAULT_MODEL } from '../src/core/index.js';
 import type { LangfuseClientLike } from '../src/langfuse.js';
 import { DbAttachmentStore, DbInternalStateStore, LocalAttachmentStorage } from '@openhermit/store';
 
@@ -327,7 +330,7 @@ class FakeLangfuseClient implements LangfuseClientLike {
 test('AgentRunner publishes SSE text events and writes minimal logs', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -391,7 +394,7 @@ test('AgentRunner publishes SSE text events and writes minimal logs', async (t) 
 test('AgentRunner builds dynamic system prompt based on available tools', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -402,7 +405,7 @@ test('AgentRunner builds dynamic system prompt based on available tools', async 
     security,
     streamFn: createSequentialStreamFn([
       (context) => {
-        capturedSystemPrompt = context.systemPrompt ?? '';
+        capturedSystemPrompt = getCurrentSystemPrompt(context.messages);
         return createTextResponseStream('captured');
       },
     ]),
@@ -444,7 +447,7 @@ test('AgentRunner builds dynamic system prompt based on available tools', async 
 test('AgentRunner injects additionalInstruction into the system prompt for that turn only', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -455,11 +458,11 @@ test('AgentRunner injects additionalInstruction into the system prompt for that 
     security,
     streamFn: createSequentialStreamFn([
       (context) => {
-        capturedPrompts.push(context.systemPrompt ?? '');
+        capturedPrompts.push(getCurrentSystemPrompt(context.messages));
         return createTextResponseStream('one');
       },
       (context) => {
-        capturedPrompts.push(context.systemPrompt ?? '');
+        capturedPrompts.push(getCurrentSystemPrompt(context.messages));
         return createTextResponseStream('two');
       },
     ]),
@@ -505,10 +508,69 @@ test('AgentRunner injects additionalInstruction into the system prompt for that 
   );
 });
 
+test('AgentRunner keeps the prompt-cache prefix byte-stable across turns', async (t) => {
+  const { workspace, security } = await createSecurityFixture(t, {
+    secrets: {
+      OPENROUTER_API_KEY: 'test-openrouter-key',
+    },
+  });
+  await security.load();
+
+  const captured: Context['messages'][] = [];
+  const runner = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: createSequentialStreamFn([
+      (context) => {
+        captured.push(structuredClone(context.messages));
+        return createTextResponseStream('one');
+      },
+      (context) => {
+        captured.push(structuredClone(context.messages));
+        return createTextResponseStream('two');
+      },
+    ]),
+  });
+
+  const sessionId = 'cli:prompt-cache-prefix';
+  await runner.openSession({ sessionId, source: { kind: 'cli', interactive: true } });
+
+  await runner.postMessage(sessionId, { text: 'first' });
+  await runner.waitForSessionIdle(sessionId);
+  // Cross a second boundary so a seconds-precision clock would show up.
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  await runner.postMessage(sessionId, { text: 'second' });
+  await runner.waitForSessionIdle(sessionId);
+
+  assert.equal(captured.length, 2);
+  const [turn1, turn2] = captured as [Context['messages'], Context['messages']];
+
+  // The system prompt (head of every request) must not change between turns.
+  assert.equal(getCurrentSystemPrompt(turn2), getCurrentSystemPrompt(turn1));
+
+  // Everything turn 1 sent before its latest user message is resent unchanged.
+  const lastUser = (messages: Context['messages']) =>
+    messages.map((m) => m.role).lastIndexOf('user');
+  const stable = lastUser(turn1);
+  assert.deepEqual(
+    turn2.slice(0, stable).map((m) => ({ role: m.role, content: m.content })),
+    turn1.slice(0, stable).map((m) => ({ role: m.role, content: m.content })),
+  );
+
+  // The precise time rides on the latest user message only.
+  const note = /\[Turn context, added by the runtime, not written by the user\] Current time: \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC/;
+  assert.match(JSON.stringify(turn2[lastUser(turn2)]?.content), note);
+  assert.doesNotMatch(JSON.stringify(turn2.slice(0, lastUser(turn2))), /\[Turn context, added by the runtime/);
+
+  // And it is never written to session history.
+  const entries = await readSessionLog(runner, sessionId);
+  assert.ok(!entries.some((e) => typeof e.content === 'string' && e.content.includes('[Turn context, added by the runtime')));
+});
+
 test('AgentRunner injects session working memory but not long-term memory', async (t) => {
   const { workspace, security, agentId } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -519,7 +581,7 @@ test('AgentRunner injects session working memory but not long-term memory', asyn
     security,
     streamFn: createSequentialStreamFn([
       (context) => {
-        capturedMessages = context.messages;
+        capturedMessages = context.messages.filter((m) => m.role !== 'system');
         return createTextResponseStream('captured');
       },
     ]),
@@ -564,7 +626,7 @@ test('AgentRunner injects session working memory but not long-term memory', asyn
 test('AgentRunner compacts older context when the estimated prompt budget is exceeded', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -629,7 +691,7 @@ test('AgentRunner compacts older context when the estimated prompt budget is exc
 test('AgentRunner retains the assistant tool call when compaction keeps a trailing tool result', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -697,7 +759,7 @@ test('AgentRunner retains the assistant tool call when compaction keeps a traili
 test('AgentRunner executes built-in tools through pi-agent-core', async (t) => {
   const { workspace, security, agentId } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -787,7 +849,7 @@ test('AgentRunner executes built-in tools through pi-agent-core', async (t) => {
 test('AgentRunner ignores whitespace-only assistant messages emitted before tool use', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -856,7 +918,7 @@ test('AgentRunner promotes thinking to text when stopReason=toolUse but no tool_
   // adapter would never see a text_final — looking like an interrupted reply.
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -905,6 +967,14 @@ test('AgentRunner promotes thinking to text when stopReason=toolUse but no tool_
 });
 
 test('AgentRunner surfaces a missing API key as an error event instead of crashing', async (t) => {
+  // Keys exported in the developer's shell are a fallback key source; scrub
+  // them so this test never reaches a real provider.
+  for (const name of Object.keys(process.env)) {
+    if (!/_API_KEY$/.test(name)) continue;
+    const saved = process.env[name];
+    delete process.env[name];
+    t.after(() => { process.env[name] = saved; });
+  }
   const { workspace, security } = await createSecurityFixture(t);
   await security.load();
 
@@ -928,10 +998,13 @@ test('AgentRunner surfaces a missing API key as an error event instead of crashi
   const backlog = runner.events.getBacklog('cli:no-key-session');
   const errorEvent = backlog.find((entry) => entry.event.type === 'error');
 
+  // The user sees the classified, actionable message; the raw provider text
+  // (which names env vars and agent ids) only goes to the persisted log.
   assert.ok(errorEvent);
-  assert.match(
+  assert.equal(errorEvent?.event.type === 'error' ? errorEvent.event.kind : undefined, 'auth');
+  assert.doesNotMatch(
     errorEvent?.event.type === 'error' ? errorEvent.event.message : '',
-    /Missing API key for provider "anthropic"/,
+    /Missing API key/,
   );
 
   const sessionEntries = await readSessionLog(runner, 'cli:no-key-session');
@@ -941,7 +1014,7 @@ test('AgentRunner surfaces a missing API key as an error event instead of crashi
       (entry) =>
         entry.role === 'error' &&
         typeof entry.message === 'string' &&
-        entry.message.includes('Missing API key for provider "anthropic"'),
+        entry.message.includes('Missing API key for provider "'),
     ),
   );
 });
@@ -949,7 +1022,7 @@ test('AgentRunner surfaces a missing API key as an error event instead of crashi
 test('AgentRunner salvages a stream cut that already produced text instead of erroring', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1007,7 +1080,7 @@ test('AgentRunner salvages a stream cut that already produced text instead of er
 test('AgentRunner still surfaces a stream cut with no produced text as an error', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1045,7 +1118,7 @@ test('AgentRunner still surfaces a stream cut with no produced text as an error'
 test('AgentRunner publishes detailed tool failure messages', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1098,7 +1171,7 @@ test('AgentRunner publishes detailed tool failure messages', async (t) => {
 test('AgentRunner rebuilds and reuses persisted session index across restarts', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1175,7 +1248,7 @@ test('AgentRunner rebuilds and reuses persisted session index across restarts', 
 test('AgentRunner injects session resumption context when reopening a persisted session', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1248,7 +1321,7 @@ test('AgentRunner restores history when a WARM session lost its in-memory messag
   // resumed is false, so the restore never runs.
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1309,7 +1382,7 @@ test('AgentRunner does not duplicate the new user message on the first turn afte
   // in-memory `messages` list both included it, and they were concatenated.
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1356,19 +1429,25 @@ test('AgentRunner does not duplicate the new user message on the first turn afte
   // the new turn input. Content may be a string or an array of parts; the
   // resumption context block is a long "Session resumption context: ..."
   // string and won't be miscounted.
+  // The runtime's per-turn "[Turn context …]" note rides on the latest user
+  // message (request-only); strip it so we compare the user's own text.
+  const stripTurnContext = (text: string): string =>
+    text.replace(/\s*\[Turn context, added by the runtime[^\]]*\][^\n]*$/, '');
   const userTexts = capturedMessages
     .filter((msg) => msg.role === 'user')
     .map((msg) => {
-      if (typeof msg.content === 'string') return msg.content.trim();
+      if (typeof msg.content === 'string') return stripTurnContext(msg.content).trim();
       if (Array.isArray(msg.content)) {
-        return msg.content
+        return stripTurnContext(msg.content
           .map((c) => (typeof c === 'object' && c && 'text' in c ? String((c as { text: unknown }).text) : ''))
-          .join('')
+          .join(''))
           .trim();
       }
       return '';
     });
   const hiUserCount = userTexts.filter((t) => t === 'hi').length;
+  const turnContextNotes = JSON.stringify(capturedMessages).match(/\[Turn context, added by the runtime/g) ?? [];
+  assert.equal(turnContextNotes.length, 1, 'exactly one turn-context note, on the latest user message');
   assert.equal(
     hiUserCount,
     1,
@@ -1387,7 +1466,7 @@ test('AgentRunner restores user-message attachments on the first turn after resu
   // as a kimi-k2.6 reply of literally "&" (thinking-only fallback).
   const { workspace, security, agentId } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1508,7 +1587,7 @@ test('AgentRunner restores user-message attachments on the first turn after resu
 test('AgentRunner emits Langfuse traces for LLM steps', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1545,9 +1624,11 @@ test('AgentRunner emits Langfuse traces for LLM steps', async (t) => {
     langfuse.traces[0]?.client.generations[0]?.body.name,
     'llm_call',
   );
+  // The generation records the configured model (the fixture has none, so the
+  // fallback default); the stubbed stream's own model shows up in the output.
   assert.equal(
     langfuse.traces[0]?.client.generations[0]?.body.model,
-    'claude-opus-4-5',
+    FALLBACK_DEFAULT_MODEL.model,
   );
   assert.equal(
     ((langfuse.traces[0]?.client.generations[0]?.body.input as Record<string, unknown>)?.messages as Array<Record<string, unknown>>)[0]?.role,
@@ -1568,7 +1649,7 @@ test('AgentRunner emits Langfuse traces for LLM steps', async (t) => {
 test('AgentRunner uses a dedicated Langfuse trace name for internal checkpoints', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1615,7 +1696,7 @@ test('AgentRunner uses a dedicated Langfuse trace name for internal checkpoints'
 
 test('AgentRunner denies memory tools when no user role is resolved (guest-level)', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
-    secrets: { ANTHROPIC_API_KEY: 'test-anthropic-key' },
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
   });
   await security.load();
 
@@ -1646,7 +1727,7 @@ test('AgentRunner denies memory tools when no user role is resolved (guest-level
 
 test('AgentRunner populates userIds on session open and reopen', async (t) => {
   const { workspace, security, agentId } = await createSecurityFixture(t, {
-    secrets: { ANTHROPIC_API_KEY: 'test-anthropic-key' },
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
   });
   await security.load();
 
@@ -1659,7 +1740,7 @@ test('AgentRunner populates userIds on session open and reopen', async (t) => {
     ]),
   });
 
-  // CLI source bootstraps owner
+  // CLI caller is resolved (auto-guest on a public agent)
   await runner.openSession({
     sessionId: 'cli:userids-test',
     source: { kind: 'cli', interactive: true },
@@ -1674,12 +1755,18 @@ test('AgentRunner populates userIds on session open and reopen', async (t) => {
   assert.ok(session, 'session should exist in DB');
   assert.ok(Array.isArray(session.userIds), 'userIds should be an array');
   assert.ok(session.userIds!.length > 0, 'userIds should have at least one entry');
-  assert.ok(session.userIds!.includes('usr-owner'), 'userIds should include the owner');
+  // Users are global and the caller resolves to a real user id; owners come
+  // from provisioning only, so an unknown CLI caller on a public agent gets a
+  // guest binding, never owner.
+  const bindings = await store.users.listByAgent({ agentId });
+  assert.equal(bindings.length, 1, 'the CLI caller gets exactly one binding');
+  assert.equal(bindings[0]!.role, 'guest', 'CLI caller must not self-bootstrap as owner');
+  assert.ok(session.userIds!.includes(bindings[0]!.userId), 'userIds should include the caller');
 });
 
 test('AgentRunner.appendMessage with appendAs=assistant stores synthetic assistant entry without user_message', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
-    secrets: { ANTHROPIC_API_KEY: 'test-anthropic-key' },
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
   });
   await security.load();
 
@@ -1724,7 +1811,7 @@ test('AgentRunner.appendMessage with appendAs=assistant stores synthetic assista
 
 test('AgentRunner.appendMessage is idempotent by messageId', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
-    secrets: { ANTHROPIC_API_KEY: 'test-anthropic-key' },
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
   });
   await security.load();
 
@@ -1765,7 +1852,7 @@ test('AgentRunner.postMessage is idempotent by messageId (safe re-delivery)', as
   // the same messageId. The second delivery must be a no-op: no duplicate log
   // entry and no second turn triggered (otherwise a retried order runs twice).
   const { workspace, security } = await createSecurityFixture(t, {
-    secrets: { ANTHROPIC_API_KEY: 'test-anthropic-key' },
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
   });
   await security.load();
 
@@ -1807,7 +1894,7 @@ test('AgentRunner.postMessage is idempotent by messageId (safe re-delivery)', as
 
 test('AgentRunner.appendMessage honours occurredAt as the persisted ts', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
-    secrets: { ANTHROPIC_API_KEY: 'test-anthropic-key' },
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
   });
   await security.load();
 
@@ -1840,7 +1927,7 @@ test('AgentRunner.appendMessage honours occurredAt as the persisted ts', async (
 
 test('AgentRunner.appendMessage bumps messageCount and lastActivityAt', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
-    secrets: { ANTHROPIC_API_KEY: 'test-anthropic-key' },
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
   });
   await security.load();
 
@@ -1925,7 +2012,7 @@ test('AgentRunner.appendMessage bumps messageCount and lastActivityAt', async (t
 test('AgentRunner strips a copied [Name] tag and transcodes @mentions in a group reply', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -1994,7 +2081,7 @@ test('AgentRunner strips a copied [Name] tag and transcodes @mentions in a group
 test('AgentRunner emits no mentions when a group reply addresses nobody', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -2039,7 +2126,7 @@ test('AgentRunner emits no mentions when a group reply addresses nobody', async 
 test('AgentRunner resets stale persisted running sessions to idle at hydration', async (t) => {
   const { workspace, security, agentId } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -2091,7 +2178,7 @@ test('turn watchdog aborts a wedged turn so the session queue is released', asyn
 
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
-      ANTHROPIC_API_KEY: 'test-anthropic-key',
+      OPENROUTER_API_KEY: 'test-openrouter-key',
     },
   });
   await security.load();
@@ -2151,7 +2238,7 @@ test('turn watchdog force-releases a turn whose wedged await ignores the abort',
   });
 
   const { workspace, security } = await createSecurityFixture(t, {
-    secrets: { ANTHROPIC_API_KEY: 'test-anthropic-key' },
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
   });
   await security.load();
 
@@ -2198,7 +2285,7 @@ test('turn watchdog rebuilds the SDK agent so the session recovers without a res
   });
 
   const { workspace, security } = await createSecurityFixture(t, {
-    secrets: { ANTHROPIC_API_KEY: 'test-anthropic-key' },
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
   });
   await security.load();
 
@@ -2240,4 +2327,420 @@ test('turn watchdog rebuilds the SDK agent so the session recovers without a res
     'the rebuilt agent replied to the follow-up message',
   );
   assert.equal(calls, 2, 'the follow-up ran a fresh stream call on the rebuilt agent');
+});
+
+test('AgentRunner.postMessage dedupes concurrent re-deliveries of the same messageId', async (t) => {
+  // Two re-deliveries racing each other must not both pass the DB-backed
+  // dedupe check (neither has written its entry yet) and trigger two turns.
+  const { workspace, security } = await createSecurityFixture(t, {
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+  });
+  await security.load();
+
+  const runner = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: createSequentialStreamFn([
+      () => createTextResponseStream('only reply'),
+    ]),
+  });
+
+  const sessionId = 'cli:post-concurrent-dup';
+  await runner.openSession({ sessionId, source: { kind: 'cli', interactive: true } });
+
+  const [a, b] = await Promise.all([
+    runner.postMessage(sessionId, { messageId: 'race-dup', text: 'buy 1 eth' }),
+    runner.postMessage(sessionId, { messageId: 'race-dup', text: 'buy 1 eth' }),
+  ]);
+  assert.equal(
+    [a.triggered, b.triggered].filter(Boolean).length,
+    1,
+    'exactly one of the concurrent deliveries triggers a turn',
+  );
+  await runner.waitForSessionIdle(sessionId);
+
+  const entries = await readSessionLog(runner, sessionId);
+  assert.equal(entries.filter((e) => e.messageId === 'race-dup').length, 1);
+
+  // The in-flight claim is released afterwards: a later re-delivery is still
+  // deduped (by the DB check) rather than wedged.
+  const later = await runner.postMessage(sessionId, { messageId: 'race-dup', text: 'buy 1 eth' });
+  assert.equal(later.triggered, false);
+});
+
+test('AgentRunner.postMessage: a concurrent re-delivery fails when the original acceptance fails', async (t) => {
+  // A duplicate must not report a final "not triggered" while the original is
+  // still in flight: if the original then fails, the sender would believe the
+  // message was accepted and never retry.
+  const { workspace, security } = await createSecurityFixture(t, {
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+  });
+  await security.load();
+
+  const runner = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: createSequentialStreamFn([() => createTextResponseStream('reply')]),
+  });
+  const sessionId = 'cli:post-dup-original-fails';
+  await runner.openSession({ sessionId, source: { kind: 'cli', interactive: true } });
+
+  const internals = runner as unknown as { persistSessionIndex: (s: unknown) => Promise<void> };
+  const persist = internals.persistSessionIndex.bind(runner);
+  let failNext = true;
+  internals.persistSessionIndex = async (session) => {
+    if (failNext) {
+      failNext = false;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      throw new Error('store unavailable');
+    }
+    return persist(session);
+  };
+
+  const [original, duplicate] = await Promise.allSettled([
+    runner.postMessage(sessionId, { messageId: 'dup-fail', text: 'buy 1 eth' }),
+    runner.postMessage(sessionId, { messageId: 'dup-fail', text: 'buy 1 eth' }),
+  ]);
+  assert.equal(original.status, 'rejected');
+  assert.equal(duplicate.status, 'rejected', 'the duplicate surfaces the failure instead of a silent no-op');
+
+  // Nothing was persisted and the claim was released: a retry is accepted.
+  const retry = await runner.postMessage(sessionId, { messageId: 'dup-fail', text: 'buy 1 eth' });
+  assert.equal(retry.triggered, true);
+  await runner.waitForSessionIdle(sessionId);
+});
+
+test('AgentRunner runs a queued group turn with its own sender role, not the next poster role', async (t) => {
+  const { workspace, security, agentId } = await createSecurityFixture(t, {
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+  });
+  await security.load();
+
+  // A known owner on this agent, reachable via a channel identity.
+  const store = await DbInternalStateStore.open();
+  t.after(() => store.close());
+  const ownerId = `usr-owner-${randomBytes(4).toString('hex')}`;
+  const ownerChannelUserId = `owner-${randomBytes(4).toString('hex')}`;
+  const now = new Date().toISOString();
+  await store.users.upsert({ userId: ownerId, name: 'Owner', createdAt: now, updatedAt: now });
+  await store.users.assignAgent({ agentId }, ownerId, 'owner', now);
+  await store.users.linkIdentity({
+    userId: ownerId, channel: 'web', channelUserId: ownerChannelUserId, createdAt: now,
+  });
+
+  // Turn 1 blocks until released, so the guest + owner turns queue behind it.
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const toolsPerCall: string[][] = [];
+  let calls = 0;
+  const runner = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: async (_model, context) => {
+      calls += 1;
+      toolsPerCall.push(getCurrentTools(context.messages).map((tool) => tool.name));
+      if (calls === 1) await firstGate;
+      return createTextResponseStream(`reply ${calls}`);
+    },
+  });
+
+  const sessionId = 'group:queued-caller-role';
+  await runner.openSession({
+    sessionId,
+    source: { kind: 'channel', interactive: false, type: 'group' },
+  });
+
+  const guestSender = (id: string, name: string) =>
+    ({ channel: 'web', channelUserId: `${id}-${randomBytes(4).toString('hex')}`, displayName: name });
+
+  await runner.postMessage(sessionId, {
+    messageId: 'q-1', text: 'first', mentioned: true, sender: guestSender('g-first', 'First'),
+  });
+  // Queued behind turn 1: a guest message, then an owner message.
+  await runner.postMessage(sessionId, {
+    messageId: 'q-2', text: 'guest asks', mentioned: true, sender: guestSender('g-second', 'Guest'),
+  });
+  await runner.postMessage(sessionId, {
+    messageId: 'q-3',
+    text: 'owner asks',
+    mentioned: true,
+    sender: { channel: 'web', channelUserId: ownerChannelUserId, displayName: 'Owner' },
+  });
+
+  releaseFirst();
+  await runner.waitForSessionIdle(sessionId);
+
+  assert.equal(toolsPerCall.length, 3, 'three turns ran');
+  assert.ok(
+    !toolsPerCall[1]!.includes('memory_add'),
+    'queued guest turn must not run with the later owner toolset',
+  );
+  assert.ok(
+    toolsPerCall[2]!.includes('memory_add'),
+    'owner turn runs with the owner toolset',
+  );
+});
+
+test('AgentRunner builds a turn caller from its own sender even when another post interleaves', async (t) => {
+  const { workspace, security, agentId } = await createSecurityFixture(t, {
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+  });
+  await security.load();
+
+  const store = await DbInternalStateStore.open();
+  t.after(() => store.close());
+  const ownerId = `usr-owner-${randomBytes(4).toString('hex')}`;
+  const ownerChannelUserId = `owner-${randomBytes(4).toString('hex')}`;
+  const now = new Date().toISOString();
+  await store.users.upsert({ userId: ownerId, name: 'Owner', createdAt: now, updatedAt: now });
+  await store.users.assignAgent({ agentId }, ownerId, 'owner', now);
+  await store.users.linkIdentity({
+    userId: ownerId, channel: 'web', channelUserId: ownerChannelUserId, createdAt: now,
+  });
+
+  const toolsPerCall: string[][] = [];
+  const runner = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: async (_model, context) => {
+      toolsPerCall.push(getCurrentTools(context.messages).map((tool) => tool.name));
+      return createTextResponseStream('ok');
+    },
+  });
+
+  const sessionId = 'group:interleaved-caller';
+  await runner.openSession({
+    sessionId,
+    source: { kind: 'channel', interactive: false, type: 'group' },
+  });
+
+  // Hold the guest's post inside its first post-resolution await (after it
+  // wrote its identity into the shared session.resolved* fields) while the
+  // owner's post runs to completion and overwrites those fields.
+  let releaseGuest!: () => void;
+  const guestGate = new Promise<void>((resolve) => { releaseGuest = resolve; });
+  let guestHeld!: () => void;
+  const guestIsHeld = new Promise<void>((resolve) => { guestHeld = resolve; });
+  const internals = runner as unknown as {
+    persistSessionIndex: (s: { resolvedUserRole?: string }) => Promise<void>;
+  };
+  const persist = internals.persistSessionIndex.bind(runner);
+  let gated = false;
+  internals.persistSessionIndex = async (session) => {
+    if (!gated && session.resolvedUserRole === 'guest') {
+      gated = true;
+      guestHeld();
+      await guestGate;
+    }
+    return persist(session);
+  };
+
+  const guestPost = runner.postMessage(sessionId, {
+    messageId: 'i-1',
+    text: 'guest asks',
+    mentioned: true,
+    sender: { channel: 'web', channelUserId: `g-${randomBytes(4).toString('hex')}`, displayName: 'Guest' },
+  });
+  await guestIsHeld;
+  await runner.postMessage(sessionId, {
+    messageId: 'i-2',
+    text: 'owner asks',
+    mentioned: true,
+    sender: { channel: 'web', channelUserId: ownerChannelUserId, displayName: 'Owner' },
+  });
+  releaseGuest();
+  await guestPost;
+  await runner.waitForSessionIdle(sessionId);
+
+  // The owner's turn was queued first, the guest's second.
+  assert.equal(toolsPerCall.length, 2, 'both turns ran');
+  assert.ok(toolsPerCall[0]!.includes('memory_add'), 'owner turn has the owner toolset');
+  assert.ok(
+    !toolsPerCall[1]!.includes('memory_add'),
+    'guest turn must not pick up the interleaved owner identity',
+  );
+});
+
+const setupOwnerGroupSession = async (t: import('node:test').TestContext, sessionId: string) => {
+  const { workspace, security, agentId } = await createSecurityFixture(t, {
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+  });
+  await security.load();
+
+  const store = await DbInternalStateStore.open();
+  t.after(() => store.close());
+  const ownerId = `usr-owner-${randomBytes(4).toString('hex')}`;
+  const ownerChannelUserId = `owner-${randomBytes(4).toString('hex')}`;
+  const now = new Date().toISOString();
+  await store.users.upsert({ userId: ownerId, name: 'Owner', createdAt: now, updatedAt: now });
+  await store.users.assignAgent({ agentId }, ownerId, 'owner', now);
+  await store.users.linkIdentity({
+    userId: ownerId, channel: 'telegram', channelUserId: ownerChannelUserId, createdAt: now,
+  });
+
+  const toolsPerCall: string[][] = [];
+  const runner = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: async (_model, context) => {
+      toolsPerCall.push(getCurrentTools(context.messages).map((tool) => tool.name));
+      return createTextResponseStream('ok');
+    },
+  });
+  await runner.openSession({
+    sessionId,
+    source: { kind: 'channel', platform: 'telegram', interactive: false, type: 'group' },
+  });
+
+  // The owner speaks first, so the session's shared resolved* fields hold
+  // the owner's identity when the next message arrives.
+  await runner.postMessage(sessionId, {
+    messageId: 'owner-1',
+    text: 'owner asks',
+    mentioned: true,
+    sender: { channel: 'telegram', channelUserId: ownerChannelUserId, displayName: 'Owner' },
+  });
+  await runner.waitForSessionIdle(sessionId);
+  assert.ok(toolsPerCall[0]!.includes('memory_add'), 'owner turn has the owner toolset');
+  return { runner, security, store, toolsPerCall };
+};
+
+test('AgentRunner: a message without a sender never inherits the previous owner caller', async (t) => {
+  const sessionId = 'group:no-sender-after-owner';
+  const { runner, toolsPerCall } = await setupOwnerGroupSession(t, sessionId);
+
+  await runner.postMessage(sessionId, { messageId: 'anon-1', text: 'who am i', mentioned: true });
+  await runner.waitForSessionIdle(sessionId);
+
+  assert.equal(toolsPerCall.length, 2, 'the no-sender turn ran');
+  assert.ok(
+    !toolsPerCall[1]!.includes('memory_add'),
+    'a no-sender message runs as the session principal, not the last (owner) sender',
+  );
+});
+
+test('AgentRunner: an unresolvable sender is rejected instead of inheriting the previous owner caller', async (t) => {
+  const sessionId = 'group:unresolved-after-owner';
+  const { runner, security, store, toolsPerCall } = await setupOwnerGroupSession(t, sessionId);
+
+  // A globally-known user with no membership on this agent does not resolve
+  // on a private agent (unknown senders are auto-created as guests instead).
+  const strangerId = `usr-stranger-${randomBytes(4).toString('hex')}`;
+  const strangerChannelUserId = `stranger-${randomBytes(4).toString('hex')}`;
+  const now = new Date().toISOString();
+  await store.users.upsert({ userId: strangerId, name: 'Stranger', createdAt: now, updatedAt: now });
+  await store.users.linkIdentity({
+    userId: strangerId, channel: 'telegram', channelUserId: strangerChannelUserId, createdAt: now,
+  });
+  (security as unknown as { getAccessLevel: () => string }).getAccessLevel = () => 'private';
+
+  await assert.rejects(
+    runner.postMessage(sessionId, {
+      messageId: 'stranger-1',
+      text: 'stranger asks',
+      mentioned: true,
+      sender: { channel: 'telegram', channelUserId: strangerChannelUserId },
+    }),
+    /not found/i,
+  );
+  await runner.waitForSessionIdle(sessionId);
+  assert.equal(toolsPerCall.length, 1, 'no turn ran for the unresolved sender');
+});
+
+test('AgentRunner: a duplicate delivery during concurrent cold loads triggers exactly one turn', async (t) => {
+  // Two deliveries of one messageId reach a runner that does not have the
+  // session in memory (gateway restart / eviction). Both cold-load it at once;
+  // they must share one RunnerSession, or each copy's private dedupe map lets
+  // its delivery through and the message runs twice.
+  const { workspace, security } = await createSecurityFixture(t, {
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+  });
+  await security.load();
+
+  const sessionId = 'cli:cold-load-dedupe';
+  const seeding = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: async () => createTextResponseStream('unused'),
+  });
+  await seeding.openSession({ sessionId, source: { kind: 'cli', interactive: true } });
+
+  let calls = 0;
+  const runner = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: async () => {
+      calls += 1;
+      return createTextResponseStream('reply');
+    },
+  });
+
+  // Script the losing interleaving deterministically through store hooks:
+  //  1. both deliveries' ensureSessionLoaded reads land together, so both see
+  //     a cold session and both start opening it;
+  //  2. the second open is held until the first delivery has already been
+  //     posted (reached the persisted-log dedupe lookup) on its session;
+  //  3. both dedupe lookups are held until both have run, so neither sees the
+  //     other's entry in the log.
+  // With separate RunnerSessions each delivery passes its own session's
+  // in-flight claim and both run a turn. With opens of one id sharing a
+  // single in-flight load, the second delivery reuses the first's session,
+  // waits on its claim and never reaches the lookup (the holds then fall
+  // through on a short timeout).
+  const store = (runner as unknown as {
+    store: {
+      sessions: { get: (...args: unknown[]) => Promise<unknown> };
+      messages: { findEntryIdByMessageId: (...args: unknown[]) => Promise<unknown> };
+    };
+  }).store;
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+  const hold = (p: Promise<void>) =>
+    Promise.race([p, new Promise((resolve) => setTimeout(resolve, 300))]);
+  const bothLoadReads = deferred();
+  const firstLookup = deferred();
+  const bothLookups = deferred();
+
+  const realGet = store.sessions.get.bind(store.sessions);
+  let gets = 0;
+  store.sessions.get = async (...args: unknown[]) => {
+    const n = ++gets;
+    const result = await realGet(...args);
+    if (n <= 2) {
+      if (n === 2) bothLoadReads.resolve();
+      await hold(bothLoadReads.promise);
+    } else if (n === 4) {
+      await hold(firstLookup.promise);
+    }
+    return result;
+  };
+  const realLookup = store.messages.findEntryIdByMessageId.bind(store.messages);
+  let lookups = 0;
+  store.messages.findEntryIdByMessageId = async (...args: unknown[]) => {
+    const n = ++lookups;
+    const result = await realLookup(...args);
+    if (n === 1) firstLookup.resolve();
+    if (n === 2) bothLookups.resolve();
+    await hold(bothLookups.promise);
+    return result;
+  };
+
+  const deliver = async () => {
+    await runner.ensureSessionLoaded(sessionId);
+    return runner.postMessage(sessionId, { messageId: 'cold-dup', text: 'buy 1 eth' });
+  };
+  const results = await Promise.all([deliver(), deliver()]);
+  await runner.waitForSessionIdle(sessionId);
+
+  assert.equal(
+    results.filter((r) => r.triggered).length,
+    1,
+    'exactly one delivery triggers a turn',
+  );
+  assert.equal(calls, 1, 'the model ran once');
+  const entries = await readSessionLog(runner, sessionId);
+  assert.equal(entries.filter((e) => e.messageId === 'cold-dup').length, 1);
 });

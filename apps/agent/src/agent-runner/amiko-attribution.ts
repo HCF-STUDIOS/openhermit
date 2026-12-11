@@ -1,5 +1,5 @@
-import type { StreamFn } from '@mariozechner/pi-agent-core';
-import { streamSimple } from '@mariozechner/pi-ai';
+import type { StreamFn } from '@earendil-works/pi-agent-core';
+import { streamSimple } from '@earendil-works/pi-ai/compat';
 
 /**
  * Wrap a stream function so requests routed through the Amiko router carry
@@ -13,7 +13,7 @@ import { streamSimple } from '@mariozechner/pi-ai';
  * platform provisions a hermit twin; agents without it (self-hosted, non-twin)
  * pass through untouched. User-supplied `options.headers` win on conflict.
  */
-export const AMIKO_TWIN_ID_HEADER = 'X-Amiko-Twin-Id';
+const AMIKO_TWIN_ID_HEADER = 'X-Amiko-Twin-Id';
 
 export const withAmikoTwinAttribution = (baseStreamFn: StreamFn | undefined): StreamFn => {
   const next = baseStreamFn ?? streamSimple;

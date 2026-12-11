@@ -3,14 +3,16 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import type { AgentTool, AgentToolUpdateCallback } from '@mariozechner/pi-agent-core';
-import { Type } from '@mariozechner/pi-ai';
+import type { AgentTool, AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
+import { Type } from 'typebox';
 import { ValidationError } from '@openhermit/shared';
 
 import { DbInternalStateStore, standaloneScope } from '@openhermit/store';
 import { createBuiltInTools, withApproval } from '../src/tools.js';
 import { createFileReadTool } from '../src/tools/file.js';
 import { createSessionListTool, createSessionReadTool, createSessionSummaryTool } from '../src/tools/session.js';
+import { createUserIdentityLinkTool } from '../src/tools/user.js';
+import type { ToolContext } from '../src/tools/shared.js';
 import { DefuddleWebProvider } from '../src/web/index.js';
 import { ExecBackendManager } from '../src/core/index.js';
 import type { ExecBackend } from '../src/core/index.js';
@@ -71,8 +73,7 @@ test('withApproval forwards signal and onUpdate to the wrapped tool', async (t) 
   let capturedSignal: AbortSignal | undefined;
   let capturedOnUpdate: AgentToolUpdateCallback<{ status: string }> | undefined;
   let approvalArgs: unknown;
-  const requestedCalls: Array<{ toolName: string; toolCallId: string; args: unknown }> = [];
-  const startedCalls: Array<{ toolName: string; toolCallId: string; args: unknown }> = [];
+  const toolCalls: Array<{ toolName: string; toolCallId: string; args: unknown }> = [];
 
   const tool: AgentTool<typeof Params, { status: string }> = {
     name: 'dangerous_tool',
@@ -94,6 +95,9 @@ test('withApproval forwards signal and onUpdate to the wrapped tool', async (t) 
     },
   };
 
+  // Approval is decided by the policy layer (ApprovalRequiredError) now, so
+  // the legacy approval callback is never consulted; onToolCall fires once
+  // before the wrapped tool runs.
   const wrapped = withApproval(
     tool,
     security,
@@ -102,10 +106,7 @@ test('withApproval forwards signal and onUpdate to the wrapped tool', async (t) 
       return 'approved';
     },
     async (toolName, toolCallId, args) => {
-      requestedCalls.push({ toolName, toolCallId, args });
-    },
-    async (toolName, toolCallId, args) => {
-      startedCalls.push({ toolName, toolCallId, args });
+      toolCalls.push({ toolName, toolCallId, args });
     },
   );
 
@@ -123,15 +124,8 @@ test('withApproval forwards signal and onUpdate to the wrapped tool', async (t) 
 
   assert.equal(capturedSignal, abortController.signal);
   assert.ok(capturedOnUpdate);
-  assert.deepEqual(approvalArgs, { value: 'payload' });
-  assert.deepEqual(requestedCalls, [
-    {
-      toolName: 'dangerous_tool',
-      toolCallId: 'call-1',
-      args: { value: 'payload' },
-    },
-  ]);
-  assert.deepEqual(startedCalls, [
+  assert.equal(approvalArgs, undefined, 'legacy approval callback is not consulted');
+  assert.deepEqual(toolCalls, [
     {
       toolName: 'dangerous_tool',
       toolCallId: 'call-1',
@@ -270,7 +264,7 @@ test('web_fetch returns status headers and body for a successful GET', async (t)
   });
   await security.load();
 
-  const tool = findTool(tools, 'web_fetch');
+  const tool = findTool(createBuiltInTools({ security, webProvider: defaultWebProvider }), 'web_fetch');
 
   await withMockFetch(
     makeFetchMock(200, 'Hello, world!', { 'content-type': 'text/plain' }),
@@ -302,7 +296,7 @@ test('web_fetch truncates large responses at max_bytes', async (t) => {
   await security.load();
 
   const bigBody = 'x'.repeat(500);
-  const tool = findTool(tools, 'web_fetch');
+  const tool = findTool(createBuiltInTools({ security, webProvider: defaultWebProvider }), 'web_fetch');
 
   await withMockFetch(makeFetchMock(200, bigBody), async () => {
     const result = await tool.execute('call-web-3', {
@@ -324,7 +318,7 @@ test('web_fetch caps max_bytes at the hard 200 KB limit', async (t) => {
   });
   await security.load();
 
-  const tool = findTool(tools, 'web_fetch');
+  const tool = findTool(createBuiltInTools({ security, webProvider: defaultWebProvider }), 'web_fetch');
 
   await withMockFetch(makeFetchMock(200, 'small body'), async () => {
     const result = await tool.execute('call-web-4', {
@@ -345,7 +339,7 @@ test('web_fetch rejects non-http/https URLs', async (t) => {
   });
   await security.load();
 
-  const tool = findTool(tools, 'web_fetch');
+  const tool = findTool(createBuiltInTools({ security, webProvider: defaultWebProvider }), 'web_fetch');
 
   await assert.rejects(
     () =>
@@ -363,7 +357,7 @@ test('web_fetch rejects malformed URLs', async (t) => {
   });
   await security.load();
 
-  const tool = findTool(tools, 'web_fetch');
+  const tool = findTool(createBuiltInTools({ security, webProvider: defaultWebProvider }), 'web_fetch');
 
   await assert.rejects(() =>
     tool.execute('call-web-6', { url: 'not a url at all', output: 'raw' }),
@@ -376,7 +370,7 @@ test('web_fetch rejects non-positive max_bytes', async (t) => {
   });
   await security.load();
 
-  const tool = findTool(tools, 'web_fetch');
+  const tool = findTool(createBuiltInTools({ security, webProvider: defaultWebProvider }), 'web_fetch');
 
   await assert.rejects(
     () =>
@@ -395,13 +389,13 @@ test('web_fetch surfaces network errors as thrown exceptions', async (t) => {
   });
   await security.load();
 
-  const tool = findTool(tools, 'web_fetch');
+  const tool = findTool(createBuiltInTools({ security, webProvider: defaultWebProvider }), 'web_fetch');
 
   await withMockFetch(makeFetchError('ECONNREFUSED'), async () => {
     await assert.rejects(
       () =>
         tool.execute('call-web-8', {
-          url: 'https://localhost:9/',
+          url: 'https://example.com/unreachable',
           output: 'raw',
         }),
       (error: unknown) => {
@@ -419,7 +413,7 @@ test('web_fetch returns non-200 status without throwing', async (t) => {
   });
   await security.load();
 
-  const tool = findTool(tools, 'web_fetch');
+  const tool = findTool(createBuiltInTools({ security, webProvider: defaultWebProvider }), 'web_fetch');
 
   await withMockFetch(makeFetchMock(404, 'Not Found'), async () => {
     const result = await tool.execute('call-web-9', {
@@ -439,7 +433,7 @@ test('web_fetch output markdown extracts main content as Markdown', async (t) =>
   });
   await security.load();
 
-  const tool = findTool(tools, 'web_fetch');
+  const tool = findTool(createBuiltInTools({ security, webProvider: defaultWebProvider }), 'web_fetch');
 
   const html = `
 <!DOCTYPE html>
@@ -778,9 +772,9 @@ test('session_summary denies access when user is not a participant', async (t) =
 // ── file_read: skill-path bypass ─────────────────────────────────────────
 
 const makeReadOnlyBackend = (agentHome: string, files: Map<string, Buffer>): ExecBackend => ({
-  id: 'host',
-  type: 'host',
-  label: 'host',
+  id: 'docker',
+  type: 'docker',
+  label: 'docker',
   username: 'tester',
   agentHome,
   ensure: async () => {},
@@ -861,4 +855,82 @@ test('file_read does not bypass numbering for paths only superficially matching 
 
   const text = (result.content[0] as { type: string; text: string }).text;
   assert.ok(text.startsWith('1\troot:x:0:0'), 'paths with .. segments are treated as non-skill — line numbers applied');
+});
+
+// ── user_identity_link: cross-account takeover regression ──────────────────
+// A real breach (Nov 2026) abused user_identity_link: the tool trusted its
+// args wholesale and was owner-gated only on the CALLING agent, so any agent
+// owner could graft an arbitrary channel session onto ANY existing user_id —
+// the attacker then authenticated as the victim. The tool must now only link
+// identities onto the caller's own user, and must never steal an identity that
+// already belongs to another user.
+const makeMockUserStore = () => {
+  const identities = new Map<string, string>(); // `${channel}:${cid}` -> userId
+  const users = new Set<string>();
+  const store = {
+    get: async (userId: string) => (users.has(userId) ? { userId } : undefined),
+    resolve: async (channel: string, cid: string) => identities.get(`${channel}:${cid}`),
+    linkIdentity: async (i: { userId: string; channel: string; channelUserId: string }) => {
+      identities.set(`${i.channel}:${i.channelUserId}`, i.userId);
+    },
+  } as unknown as import('@openhermit/store').UserStore;
+  return { identities, users, store };
+};
+
+const makeLinkTool = (mock: ReturnType<typeof makeMockUserStore>, currentUserId?: string) =>
+  createUserIdentityLinkTool({
+    security: {} as never,
+    userStore: mock.store,
+    storeScope: standaloneScope,
+    currentUserId,
+  } as unknown as ToolContext);
+
+test('user_identity_link refuses to graft an identity onto a different user', async () => {
+  const mock = makeMockUserStore();
+  mock.users.add('usr-caller');
+  mock.users.add('usr-victim');
+  const tool = makeLinkTool(mock, 'usr-caller');
+
+  await assert.rejects(
+    () => tool.execute('c1', { user_id: 'usr-victim', channel: 'web', channel_user_id: 'deadbeef' }),
+    (err: any) => err instanceof ValidationError && /only link an identity to your own user/.test(err.message),
+    'grafting onto another user must be rejected',
+  );
+  assert.equal(mock.identities.size, 0, 'no identity should have been linked');
+});
+
+test('user_identity_link allows linking a new identity to the caller\'s own user', async () => {
+  const mock = makeMockUserStore();
+  mock.users.add('usr-caller');
+  const tool = makeLinkTool(mock, 'usr-caller');
+
+  const result = await tool.execute('c2', { user_id: 'usr-caller', channel: 'web', channel_user_id: 'abc123' });
+  assert.match(getFirstText(result), /Linked web:abc123 to user usr-caller/);
+  assert.equal(mock.identities.get('web:abc123'), 'usr-caller', 'self-link should persist');
+});
+
+test('user_identity_link refuses to steal an identity already bound to another user', async () => {
+  const mock = makeMockUserStore();
+  mock.users.add('usr-caller');
+  mock.identities.set('telegram:999', 'usr-thirdparty');
+  const tool = makeLinkTool(mock, 'usr-caller');
+
+  await assert.rejects(
+    () => tool.execute('c3', { user_id: 'usr-caller', channel: 'telegram', channel_user_id: '999' }),
+    (err: any) => err instanceof ValidationError && /already linked to a different user/.test(err.message),
+    'stealing a third party identity must be rejected',
+  );
+  assert.equal(mock.identities.get('telegram:999'), 'usr-thirdparty', 'victim identity must be untouched');
+});
+
+test('user_identity_link requires a resolved caller identity', async () => {
+  const mock = makeMockUserStore();
+  mock.users.add('usr-x');
+  const tool = makeLinkTool(mock, undefined);
+
+  await assert.rejects(
+    () => tool.execute('c4', { user_id: 'usr-x', channel: 'web', channel_user_id: 'z' }),
+    (err: any) => err instanceof ValidationError && /requires a resolved caller identity/.test(err.message),
+    'an unresolved caller must not be able to link identities',
+  );
 });
