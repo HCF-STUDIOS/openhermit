@@ -2386,6 +2386,72 @@ test('turn watchdog rebuilds the SDK agent so the session recovers without a res
   assert.equal(calls, 2, 'the follow-up ran a fresh stream call on the rebuilt agent');
 });
 
+test('afterToolCall hook from an abandoned (force-released) agent does not touch the replacement turn', async (t) => {
+  const { workspace, security } = await createSecurityFixture(t, {
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+  });
+  await security.load();
+
+  const runner = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: createSequentialStreamFn([]),
+  });
+  await runner.openSession({
+    sessionId: 'cli:stale-hook',
+    source: { kind: 'cli', interactive: true },
+  });
+
+  type HookCtx = {
+    toolCall: { id: string; name: string };
+    args: unknown;
+    isError: boolean;
+    result: { content: Array<{ type: 'text'; text: string }> };
+  };
+  const internals = runner as unknown as {
+    sessions: Map<string, {
+      agent: { abort: () => void };
+      loopGuard: { window: string[]; staleStreak: number };
+      pendingToolCallArgs: Map<string, unknown>;
+      consecutiveToolFailures: number;
+    }>;
+    makeAfterToolCallHook: (
+      session: unknown,
+      owner: () => unknown,
+    ) => (ctx: HookCtx) => Promise<unknown>;
+  };
+  const session = internals.sessions.get('cli:stale-hook');
+  assert.ok(session);
+  let aborts = 0;
+  session.agent.abort = () => {
+    aborts += 1;
+  };
+  session.pendingToolCallArgs.set('call-current', { q: 1 });
+
+  const abandonedAgent = {};
+  const staleHook = internals.makeAfterToolCallHook.call(runner, session, () => abandonedAgent);
+  const ctx = (id: string): HookCtx => ({
+    toolCall: { id, name: 'probe' },
+    args: { q: 1 },
+    isError: true,
+    result: { content: [{ type: 'text', text: 'late' }] },
+  });
+  for (let i = 0; i < 20; i += 1) {
+    assert.equal(await staleHook(ctx('call-current')), undefined);
+  }
+  assert.deepEqual(session.loopGuard.window, []);
+  assert.equal(session.consecutiveToolFailures, 0);
+  assert.equal(session.pendingToolCallArgs.has('call-current'), true);
+  assert.equal(aborts, 0);
+
+  // The hook bound to the current agent still applies the guards.
+  const liveHook = internals.makeAfterToolCallHook.call(runner, session, () => session.agent);
+  await liveHook(ctx('call-current'));
+  assert.equal(session.loopGuard.window.length, 1);
+  assert.equal(session.consecutiveToolFailures, 1);
+  assert.equal(session.pendingToolCallArgs.has('call-current'), false);
+});
+
 test('AgentRunner.postMessage dedupes concurrent re-deliveries of the same messageId', async (t) => {
   // Two re-deliveries racing each other must not both pass the DB-backed
   // dedupe check (neither has written its entry yet) and trigger two turns.

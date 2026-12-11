@@ -1124,7 +1124,7 @@ export class AgentRunner implements SessionRuntime {
       resolvedUserName,
       resolvedChannel,
       resolvedChannelUserId,
-      async (ctx) => (session ? this.makeAfterToolCallHook(session)(ctx) : undefined),
+      async (ctx) => (session ? this.makeAfterToolCallHook(session, () => agent)(ctx) : undefined),
     );
     session = {
       spec: effectiveSpec,
@@ -1716,7 +1716,7 @@ export class AgentRunner implements SessionRuntime {
       session.resolvedUserName,
       session.resolvedChannel,
       session.resolvedChannelUserId,
-      this.makeAfterToolCallHook(session),
+      this.makeAfterToolCallHook(session, () => freshAgent),
     );
     freshAgent.state.messages.push(...previousMessages);
 
@@ -2384,9 +2384,17 @@ export class AgentRunner implements SessionRuntime {
    *
    * Extracted so both the session-open path and {@link rebuildSessionAgent}
    * wire identical behavior onto the agent.
+   *
+   * `owner` returns the agent this hook was wired onto. After a watchdog
+   * force-release the abandoned agent keeps its hook, and a tool on it may
+   * still finish later; such a stale result must not advance the replacement
+   * turn's guards or abort the replacement agent, so it is ignored.
    */
-  private makeAfterToolCallHook(session: RunnerSession): AfterToolCallHook {
+  private makeAfterToolCallHook(session: RunnerSession, owner: () => Agent | undefined): AfterToolCallHook {
     return async (ctx) => {
+      if (owner() !== session.agent) {
+        return undefined;
+      }
       // Handled here — `tool_execution_end` must not apply the guards again.
       session.pendingToolCallArgs.delete(ctx.toolCall.id);
       const reminder = this.applyToolResultGuards(session, ctx.toolCall.name, ctx.args, ctx.isError);
