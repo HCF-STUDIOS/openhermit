@@ -1693,9 +1693,9 @@ export class AgentRunner implements SessionRuntime {
   private recoverFromContextOverflow(session: RunnerSession): void {
     const messages = session.agent.state.messages;
     const before = messages.length;
-    const shrunk = shrinkMessagesForRetry(messages);
-    messages.length = 0;
-    messages.push(...shrunk);
+    // Shrink only the conversation; replaceConversation keeps the system head
+    // (system prompt + tool declarations) that pi-agent-core carries in-band.
+    replaceConversation(messages, shrinkMessagesForRetry(messages));
     this.logRuntime(
       `context overflow in ${session.spec.sessionId}: shrank transcript ${before} → ${messages.length} messages, retrying turn`,
     );
@@ -2112,6 +2112,7 @@ export class AgentRunner implements SessionRuntime {
         session.consecutiveToolFailures = 0;
         session.contextOverflowRetriesRemaining = CONTEXT_OVERFLOW_MAX_RETRIES;
         delete session.pendingContextOverflowRetry;
+        delete session.contextOverflowRetryInFlight;
         delete session.lastTurnModelError;
         if (message.messageId !== undefined) {
           session.currentTurnCorrelationId = message.messageId;
@@ -2161,7 +2162,12 @@ export class AgentRunner implements SessionRuntime {
         while (session.pendingContextOverflowRetry) {
           delete session.pendingContextOverflowRetry;
           this.recoverFromContextOverflow(session);
-          await session.agent.continue();
+          session.contextOverflowRetryInFlight = true;
+          try {
+            await session.agent.continue();
+          } finally {
+            delete session.contextOverflowRetryInFlight;
+          }
         }
       } catch (error) {
         await surfaceRunError(
@@ -4041,6 +4047,9 @@ export class AgentRunner implements SessionRuntime {
     switch (event.type) {
       case 'agent_start': {
         const ts = new Date().toISOString();
+        // A context-overflow retry continues the same external turn: its
+        // start was already published for the first attempt.
+        if (session.contextOverflowRetryInFlight) break;
         void this.events.publish({
           type: 'agent_start',
           sessionId: session.spec.sessionId,
@@ -4449,6 +4458,12 @@ export class AgentRunner implements SessionRuntime {
       }
 
       case 'agent_end': {
+        // The attempt that just ended overflowed and a shrink-and-retry is
+        // pending (driven in `run`): keep the external turn open — no idle
+        // flip, no completed-turn count, no agent_end publish, and keep the
+        // correlation id for the retry's final reply. The final attempt's
+        // agent_end (or handleRunError) closes the turn.
+        if (session.pendingContextOverflowRetry) break;
         const ts = new Date().toISOString();
         let finalText = session.latestAssistantText;
         // Capture the roster synchronously: the emit below runs in a detached,

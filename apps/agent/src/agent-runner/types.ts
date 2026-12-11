@@ -119,8 +119,15 @@ export interface RunnerSession extends SessionDescriptor {
   /** Set by the subscriber when a turn failed with `context_too_long` and a
    *  retry budget remains: the error is NOT surfaced; instead the turn driver
    *  deterministically shrinks the live transcript and re-generates via
-   *  `agent.continue()`. Cleared by the driver before each retry. */
+   *  `agent.continue()`. Cleared by the driver before each retry. While set,
+   *  the SDK's `agent_end` for the failed attempt is swallowed so the external
+   *  turn stays open (no idle flip, no `agent_end` publish, correlation id kept)
+   *  until the final attempt completes. */
   pendingContextOverflowRetry?: boolean;
+  /** True while the turn driver is running a context-overflow retry
+   *  (`agent.continue()`): the retry's `agent_start` is not re-published, so
+   *  consumers see one start/end pair for the whole turn. */
+  contextOverflowRetryInFlight?: boolean;
 }
 
 export interface AgentRunnerOptions {

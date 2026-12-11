@@ -3,6 +3,7 @@ import type { AssistantMessage } from '@earendil-works/pi-ai';
 
 import { applyRollingWindow } from './context-compaction.js';
 import { isAssistantMessage } from './message-utils.js';
+import { splitSystemMessages } from './system-message.js';
 
 /**
  * Context-overflow recovery.
@@ -58,9 +59,16 @@ const isFailedTrailingAssistant = (m: AgentMessage): boolean =>
 /**
  * Deterministically shrink a live transcript for a context-overflow retry.
  *
+ * Only the conversation is shrunk: pi-agent-core carries the system prompt and
+ * tool declarations in-band as `role: "system"` messages, which are always kept
+ * (returned at the head, as `replaceConversation` would place them).
+ *
  * 1. Drop the trailing failed-generation assistant placeholder(s).
  * 2. Aggressively roll the window back to roughly half its length (floored at
  *    {@link CONTEXT_OVERFLOW_MIN_RETAINED_MESSAGES}), keeping tool pairs intact.
+ *    If the cut falls after the current turn's user message (a turn with many
+ *    tool calls), that message is re-attached ahead of the retained tail so the
+ *    retry still answers the instruction it was asked.
  * 3. Drop any trailing assistant message so the result ends on a user/tool-result
  *    message, satisfying `agent.continue()`'s precondition.
  *
@@ -72,25 +80,37 @@ export const shrinkMessagesForRetry = (
   options: { minRetained?: number } = {},
 ): AgentMessage[] => {
   const minRetained = options.minRetained ?? CONTEXT_OVERFLOW_MIN_RETAINED_MESSAGES;
+  const { system, conversation } = splitSystemMessages(messages);
 
   // 1. Drop trailing failed-generation placeholder(s).
-  let end = messages.length;
-  while (end > 0 && isFailedTrailingAssistant(messages[end - 1]!)) {
+  let end = conversation.length;
+  while (end > 0 && isFailedTrailingAssistant(conversation[end - 1]!)) {
     end -= 1;
   }
-  const withoutPlaceholder = messages.slice(0, end);
+  const withoutPlaceholder = conversation.slice(0, end);
 
-  // 2. Aggressive rolling window — halve, floored at minRetained.
+  // 2. Aggressive rolling window — halve, floored at minRetained — while
+  //    keeping the current turn's user message.
   const target = Math.max(minRetained, Math.floor(withoutPlaceholder.length / 2));
   const windowed = applyRollingWindow(withoutPlaceholder, target);
+  const cutIndex = withoutPlaceholder.length - windowed.length;
+  let lastUserIndex = -1;
+  for (let i = withoutPlaceholder.length - 1; i >= 0; i -= 1) {
+    if ((withoutPlaceholder[i] as { role?: unknown }).role === 'user') {
+      lastUserIndex = i;
+      break;
+    }
+  }
+  const kept =
+    lastUserIndex !== -1 && lastUserIndex < cutIndex
+      ? [withoutPlaceholder[lastUserIndex]!, ...windowed]
+      : windowed;
 
   // 3. Ensure the tail is a user/tool-result message for continue().
-  let lastIndex = windowed.length - 1;
-  while (lastIndex >= 0 && (windowed[lastIndex] as AssistantMessage).role === 'assistant') {
+  let lastIndex = kept.length - 1;
+  while (lastIndex >= 0 && (kept[lastIndex] as AssistantMessage).role === 'assistant') {
     lastIndex -= 1;
   }
-  const trimmed = lastIndex < windowed.length - 1 ? windowed.slice(0, lastIndex + 1) : windowed;
 
-  // Guarantee a fresh array even when every step above was a no-op.
-  return trimmed === messages ? messages.slice() : trimmed.slice();
+  return [...system, ...kept.slice(0, lastIndex + 1)];
 };

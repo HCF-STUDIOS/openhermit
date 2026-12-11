@@ -185,3 +185,39 @@ test('shrink: a larger minRetained keeps more messages', () => {
 test('MIN_RETAINED constant is a sane positive number', () => {
   assert.ok(CONTEXT_OVERFLOW_MIN_RETAINED_MESSAGES > 0);
 });
+
+const system = (text: string): AgentMessage =>
+  ({ role: 'system', content: text }) as unknown as AgentMessage;
+
+test('shrink: keeps the system head (prompt + tool declarations)', () => {
+  const messages: AgentMessage[] = [system('prompt+tools')];
+  for (let i = 0; i < 10; i += 1) {
+    messages.push(user(`u${i}`), assistant(`a${i}`));
+  }
+  messages.push(user('current'), assistant('failed', 'error'));
+  const out = shrinkMessagesForRetry(messages, { minRetained: 4 });
+  assert.equal(role(out[0]!), 'system');
+  assert.equal(out.filter((m) => role(m) === 'system').length, 1);
+  assert.ok(out.length < messages.length, 'should shrink');
+  assert.equal(role(out[out.length - 1]!), 'user');
+});
+
+test('shrink: keeps the current turn user message when the cut lands in its tool loop', () => {
+  const current = user('do the thing');
+  const messages: AgentMessage[] = [system('prompt')];
+  for (let i = 0; i < 4; i += 1) {
+    messages.push(user(`u${i}`), assistant(`a${i}`));
+  }
+  messages.push(current);
+  for (let i = 0; i < 12; i += 1) {
+    messages.push(toolCall(`t${i}`, 'exec'), toolResult(`t${i}`, 'exec'));
+  }
+  messages.push(assistant('failed', 'error'));
+  const out = shrinkMessagesForRetry(messages);
+  assert.ok(out.includes(current), 'current turn user message was dropped');
+  assert.equal(role(out[0]!), 'system');
+  assert.equal(out[1], current);
+  assert.equal(role(out[2]!), 'assistant');
+  assert.ok(out.length < messages.length, 'should shrink');
+  assert.equal(role(out[out.length - 1]!), 'toolResult');
+});
