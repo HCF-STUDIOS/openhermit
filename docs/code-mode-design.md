@@ -46,7 +46,7 @@ model ──run_code(source)──▶ AgentRunner
                                │  write program + generated SDK into sandbox
                                ▼
                           ExecBackend (per-agent sandbox)
-                               │  node/tsx (or python) runs the program
+                               │  node (or python) runs the program
                                │  SDK calls tools via a bridge ◀─┐
                                ▼                                  │ RPC
                           program stdout / returned value ────────┘
@@ -168,9 +168,10 @@ never adds the toolset, so there is zero behavior change in production.
 
 ## Open questions
 
-- Runtime for TS: `tsx` (needs the dep present in every sandbox image) vs.
-  pre-transpile on the host and ship JS. Leaning host-transpile to avoid a
-  per-image dependency.
+- ~~Runtime for TS~~ — decided: the host type-strips TypeScript with Node's
+  built-in `module.stripTypeScriptTypes` and ships an `.mjs` module, so the
+  sandbox only needs a plain `node` (no `tsx`, no runtime `npx` download). A
+  missing runtime fails fast with exit 127 and a clear message.
 - Bridge transport across all three backend types (docker / e2b / ssh) —
   loopback HTTP is the most portable but needs the tightest auth.
 - Per-run tool-call budget and how to surface "budget exhausted" back into the

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { createRunCodeTool, createRunCodeToolset } from '../src/tools/run-code.js';
+import { createRunCodeTool, createRunCodeToolset, runCommand, shellQuote } from '../src/tools/run-code.js';
 import { createBuiltInToolsets } from '../src/tools.js';
 import type { ToolContext } from '../src/tools/shared.js';
 
@@ -54,19 +54,21 @@ test('run_code: is unavailable without an exec backend', async () => {
   assert.match((res.content[0] as { text: string }).text, /unavailable/i);
 });
 
-test('run_code: writes the program and runs it with tsx by default', async () => {
+test('run_code: transpiles TypeScript on the host and runs it with plain node by default', async () => {
   const sink = { execs: [] as ExecCall[], writes: [] as { path: string; data: string }[] };
   const tool = createRunCodeTool(makeContext(makeFakeBackend(sink)));
-  const res = await tool.execute('call-1', { source: 'console.log("hi")' });
+  const res = await tool.execute('call-1', { source: 'const msg: string = "hi";\nconsole.log(msg);' });
 
-  // Program written under the agent home run-code dir with the .ts extension.
+  // Type-stripped program written under the agent home run-code dir as an ES module.
   assert.equal(sink.writes.length, 1);
-  assert.match(sink.writes[0]!.path, /^\/home\/agent\/\.openhermit\/run-code\/program-call-1\.ts$/);
-  assert.equal(sink.writes[0]!.data, 'console.log("hi")');
+  assert.match(sink.writes[0]!.path, /^\/home\/agent\/\.openhermit\/run-code\/program-call-1\.mjs$/);
+  assert.doesNotMatch(sink.writes[0]!.data, /: string/);
+  assert.match(sink.writes[0]!.data, /console\.log\(msg\)/);
 
-  // mkdir -p then tsx run.
+  // mkdir -p then a plain node run — no tsx / npx download inside the sandbox.
   assert.match(sink.execs[0]!.command, /^mkdir -p /);
-  assert.match(sink.execs[1]!.command, /npx --yes tsx .*program-call-1\.ts$/);
+  assert.doesNotMatch(sink.execs[1]!.command, /npx|tsx/);
+  assert.match(sink.execs[1]!.command, /command -v node .*exit 127; \}; node '[^']*program-call-1\.mjs'$/);
 
   const details = res.details as { exitCode: number; language: string; stdout: string };
   assert.equal(details.exitCode, 0);
@@ -80,14 +82,49 @@ test('run_code: selects the runtime by language', async () => {
     source: 'x',
     language: 'javascript',
   });
-  assert.match(js.execs[1]!.command, /^node .*\.js$/);
+  assert.match(js.execs[1]!.command, /; node '.*\.js'$/);
 
   const py = { execs: [] as ExecCall[], writes: [] as { path: string; data: string }[] };
   await createRunCodeTool(makeContext(makeFakeBackend(py))).execute('c', {
     source: 'x',
     language: 'python',
   });
-  assert.match(py.execs[1]!.command, /^python3 .*\.py$/);
+  assert.match(py.execs[1]!.command, /command -v python3 .*; python3 '.*\.py'$/);
+});
+
+test('run_code: invalid TypeScript fails clearly without touching the sandbox', async () => {
+  const sink = { execs: [] as ExecCall[], writes: [] as { path: string; data: string }[] };
+  const tool = createRunCodeTool(makeContext(makeFakeBackend(sink)));
+  const res = await tool.execute('call-1', { source: 'const a: = ;' });
+  const details = res.details as { exitCode: number; stderr: string };
+  assert.equal(details.exitCode, 1);
+  assert.match(details.stderr, /TypeScript could not be transpiled/);
+  assert.equal(sink.execs.length, 0);
+  assert.equal(sink.writes.length, 0);
+});
+
+test('run_code: shell-quotes sandbox paths that contain spaces or quotes', async () => {
+  const sink = { execs: [] as ExecCall[], writes: [] as { path: string; data: string }[] };
+  const backend = { ...makeFakeBackend(sink), agentHome: "/home/my agent's home" };
+  await createRunCodeTool(makeContext(backend)).execute('call-1', {
+    source: 'print(1)',
+    language: 'python',
+  });
+  assert.equal(
+    sink.execs[0]!.command,
+    `mkdir -p '/home/my agent'\\''s home/.openhermit/run-code'`,
+  );
+  assert.match(
+    sink.execs[1]!.command,
+    /; python3 '\/home\/my agent'\\''s home\/\.openhermit\/run-code\/program-call-1\.py'$/,
+  );
+});
+
+test('shellQuote / runCommand: missing runtime fails with a clear message', () => {
+  assert.equal(shellQuote("a b'c"), `'a b'\\''c'`);
+  const cmd = runCommand('python', '/x/p.py');
+  assert.match(cmd, /^command -v python3 >\/dev\/null 2>&1 \|\| \{ echo "run_code: 'python3' is not installed in this sandbox/);
+  assert.match(cmd, /exit 127; \}/);
 });
 
 test('run_code: propagates session/agent identity env to the run', async () => {
@@ -104,7 +141,7 @@ test('run_code: sanitizes an unsafe tool-call id into the filename', async () =>
   const sink = { execs: [] as ExecCall[], writes: [] as { path: string; data: string }[] };
   const tool = createRunCodeTool(makeContext(makeFakeBackend(sink)));
   await tool.execute('../../etc/passwd', { source: 'x' });
-  assert.match(sink.writes[0]!.path, /program-_+etc_passwd\.ts$/);
+  assert.match(sink.writes[0]!.path, /program-_+etc_passwd\.mjs$/);
   assert.ok(!sink.writes[0]!.path.includes('..'));
 });
 

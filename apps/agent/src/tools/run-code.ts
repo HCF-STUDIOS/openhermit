@@ -1,4 +1,6 @@
-import { Type, type Static } from '@mariozechner/pi-ai';
+import { stripTypeScriptTypes } from 'node:module';
+
+import { Type, type Static } from 'typebox';
 
 import {
   type PolicyAwareTool,
@@ -53,23 +55,60 @@ const RunCodeParams = Type.Object({
 
 type RunCodeArgs = Static<typeof RunCodeParams>;
 
+/**
+ * File extension of the program as it is written into the sandbox. TypeScript
+ * is transpiled on the host (see `prepareProgram`) and shipped as an ES module,
+ * so the sandbox only ever needs a plain `node` — no `tsx`, no `npx` download.
+ */
 const EXTENSION: Record<RunCodeLanguage, string> = {
-  typescript: 'ts',
+  typescript: 'mjs',
   javascript: 'js',
   python: 'py',
 };
 
-/** Shell command that runs the materialized program file with its runtime. */
-const runCommand = (language: RunCodeLanguage, programPath: string): string => {
-  switch (language) {
-    case 'typescript':
-      // tsx runs TS directly; assumes it is available in the sandbox image.
-      return `npx --yes tsx ${programPath}`;
-    case 'javascript':
-      return `node ${programPath}`;
-    case 'python':
-      return `python3 ${programPath}`;
+/** Interpreter binary each language needs inside the sandbox. */
+const RUNTIME: Record<RunCodeLanguage, string> = {
+  typescript: 'node',
+  javascript: 'node',
+  python: 'python3',
+};
+
+/** POSIX single-quote a string for safe interpolation into a shell command. */
+export const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+
+/**
+ * Turn the model-supplied source into the program that runs in the sandbox.
+ * TypeScript is type-stripped on the host with Node's built-in transformer
+ * (the gateway already requires a Node with `module.stripTypeScriptTypes`),
+ * so no TypeScript runtime has to be provisioned in — or downloaded into —
+ * every sandbox image.
+ */
+const prepareProgram = (
+  language: RunCodeLanguage,
+  source: string,
+): { ok: true; program: string } | { ok: false; error: string } => {
+  if (language !== 'typescript') return { ok: true, program: source };
+  try {
+    return { ok: true, program: stripTypeScriptTypes(source, { mode: 'transform' }) };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: `run_code: TypeScript could not be transpiled: ${message}` };
   }
+};
+
+/**
+ * Shell command that runs the materialized program file with its runtime.
+ * Fails fast with a clear message (exit 127) when the runtime is not
+ * installed in the sandbox image, instead of a bare "command not found".
+ */
+export const runCommand = (language: RunCodeLanguage, programPath: string): string => {
+  const bin = RUNTIME[language];
+  return (
+    `command -v ${bin} >/dev/null 2>&1 || ` +
+    `{ echo "run_code: '${bin}' is not installed in this sandbox; ` +
+    `${language} programs cannot run here." >&2; exit 127; }; ` +
+    `${bin} ${shellQuote(programPath)}`
+  );
 };
 
 export const createRunCodeTool = (
@@ -98,6 +137,12 @@ export const createRunCodeTool = (
     }
 
     const language: RunCodeLanguage = args.language ?? 'typescript';
+    const prepared = prepareProgram(language, args.source);
+    if (!prepared.ok) {
+      const details = { language, stdout: '', stderr: prepared.error, exitCode: 1, durationMs: 0 };
+      return { content: asTextContent(formatJson(details)), details };
+    }
+
     const backend = context.execBackendManager.get(args.alias);
     await backend.ensure();
     context.onExec?.();
@@ -109,8 +154,8 @@ export const createRunCodeTool = (
     const programPath = `${dir}/program-${safeId}.${EXTENSION[language]}`;
 
     // Ensure the target directory exists before writing the program.
-    await backend.exec(`mkdir -p ${dir}`);
-    await backend.files.write(programPath, Buffer.from(args.source, 'utf8'), 'overwrite');
+    await backend.exec(`mkdir -p ${shellQuote(dir)}`);
+    await backend.files.write(programPath, Buffer.from(prepared.program, 'utf8'), 'overwrite');
 
     // Expose the calling session/agent to the program, matching `exec`, so any
     // in-sandbox CLIs it spawns can route async results back to this session.
