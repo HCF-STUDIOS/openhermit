@@ -1,4 +1,4 @@
-import type { ImageContent, TextContent } from '@mariozechner/pi-ai';
+import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
 
 /**
  * Content-based loop guard.
@@ -15,7 +15,9 @@ import type { ImageContent, TextContent } from '@mariozechner/pi-ai';
  * repeats are counted within a per-turn sliding window. Crossing a reminder
  * threshold appends an escalating advisory to the offending tool result (the
  * model sees it and can course-correct); crossing the abort threshold releases
- * the turn outright, the same lever the failure guard pulls.
+ * the turn outright, the same lever the failure guard pulls. A second ceiling
+ * — a streak of consecutive calls that introduce no new signature — catches
+ * multi-call cycles (A,B,A,B…) that never push one signature to the abort count.
  *
  * Modeled on DeepSeek Harness's `guard/repeat-tool-reminder`, adapted to our
  * `afterToolCall` hook: dsh injects a reminder message, we append to the result
@@ -35,13 +37,41 @@ export const LOOP_GUARD_REMINDER_THRESHOLDS = [3, 5, 8] as const;
  *  the identical call this many times is wedged, not exploring. */
 export const LOOP_GUARD_ABORT_THRESHOLD = 12;
 
+/** Consecutive calls that each repeat a signature already in the window (no
+ *  new call shape at all) after which the turn is aborted. This is the ceiling
+ *  for multi-call cycles: an A,B,A,B oscillation caps each signature at
+ *  `LOOP_GUARD_WINDOW / 2` occurrences, so the per-signature
+ *  {@link LOOP_GUARD_ABORT_THRESHOLD} would never fire. Any novel call resets
+ *  the streak. Set to twice the per-signature ceiling so a 2-cycle aborts after
+ *  the same number of calls per signature as a single-call loop. */
+export const LOOP_GUARD_STALE_STREAK_ABORT = LOOP_GUARD_ABORT_THRESHOLD * 2;
+
+/** Per-turn loop-guard state. Create with {@link createLoopGuardState}, clear
+ *  at turn start with {@link resetLoopGuardState}. */
+export interface LoopGuardState {
+  /** Most recent tool-call signatures, capped at {@link LOOP_GUARD_WINDOW}. */
+  window: string[];
+  /** Consecutive calls whose signature was already present in the window. */
+  staleStreak: number;
+}
+
+export const createLoopGuardState = (): LoopGuardState => ({ window: [], staleStreak: 0 });
+
+export const resetLoopGuardState = (state: LoopGuardState): void => {
+  state.window.length = 0;
+  state.staleStreak = 0;
+};
+
 export interface LoopGuardDecision {
   /** Occurrences of this signature within the window, including the current call. */
   count: number;
   /** Advisory text to append to the tool result, set only when a reminder
    *  threshold was crossed exactly on this call. */
   reminder?: string;
-  /** True once the abort threshold is reached — caller should release the turn. */
+  /** Consecutive calls (including this one) that repeated a signature already
+   *  in the window. */
+  staleStreak: number;
+  /** True once either abort ceiling is reached — caller should release the turn. */
   abort: boolean;
 }
 
@@ -76,11 +106,14 @@ const buildReminder = (name: string, count: number): string => {
 };
 
 /**
- * Record a tool call in the per-turn window and decide whether to nudge or abort.
- * Mutates `window` in place (append + trim to {@link LOOP_GUARD_WINDOW}).
+ * Record a tool call in the per-turn state and decide whether to nudge or abort.
+ * Mutates `state` in place (append + trim the window to {@link LOOP_GUARD_WINDOW},
+ * update the stale streak).
  */
-export const recordToolCall = (window: string[], name: string, args: unknown): LoopGuardDecision => {
+export const recordToolCall = (state: LoopGuardState, name: string, args: unknown): LoopGuardDecision => {
   const signature = canonicalizeToolCall(name, args);
+  const { window } = state;
+  state.staleStreak = window.includes(signature) ? state.staleStreak + 1 : 0;
   window.push(signature);
   const overflow = window.length - LOOP_GUARD_WINDOW;
   if (overflow > 0) {
@@ -92,10 +125,11 @@ export const recordToolCall = (window: string[], name: string, args: unknown): L
       count += 1;
     }
   }
-  const abort = count >= LOOP_GUARD_ABORT_THRESHOLD;
+  const staleStreak = state.staleStreak;
+  const abort = count >= LOOP_GUARD_ABORT_THRESHOLD || staleStreak >= LOOP_GUARD_STALE_STREAK_ABORT;
   return (LOOP_GUARD_REMINDER_THRESHOLDS as readonly number[]).includes(count)
-    ? { count, abort, reminder: buildReminder(name, count) }
-    : { count, abort };
+    ? { count, staleStreak, abort, reminder: buildReminder(name, count) }
+    : { count, staleStreak, abort };
 };
 
 /** Append the advisory as a trailing text block, preserving existing content. */

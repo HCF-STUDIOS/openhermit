@@ -42,7 +42,7 @@ import {
   type SyncSkillEntry,
 } from './core/index.js';
 import { ApprovalGate } from './agent-runner/approval-gate.js';
-import { appendReminder, recordToolCall } from './agent-runner/loop-guard.js';
+import { LOOP_GUARD_ABORT_THRESHOLD, appendReminder, createLoopGuardState, recordToolCall, resetLoopGuardState } from './agent-runner/loop-guard.js';
 import { buildSystemPrompt } from './agent-runner/prompt.js';
 import { AgentEventBus } from './events.js';
 import { buildSessionSummaries, createPersistedSessionIndexEntry } from './agent-runner/session-index.js';
@@ -1142,7 +1142,8 @@ export class AgentRunner implements SessionRuntime {
       messageCount: persisted?.messageCount ?? 0,
       completedTurnCount: persisted?.completedTurnCount ?? 0,
       consecutiveToolFailures: 0,
-      toolCallSignatures: [],
+      loopGuard: createLoopGuardState(),
+      pendingToolCallArgs: new Map(),
       ...(persisted?.description ? { description: persisted.description } : {}),
       ...(persisted?.descriptionSource
         ? { descriptionSource: persisted.descriptionSource }
@@ -1728,7 +1729,8 @@ export class AgentRunner implements SessionRuntime {
     session.agent = freshAgent;
     // The wedged turn is over; the next message starts a clean turn.
     session.consecutiveToolFailures = 0;
-    session.toolCallSignatures.length = 0;
+    resetLoopGuardState(session.loopGuard);
+    session.pendingToolCallArgs.clear();
     this.logRuntime(
       `turn watchdog: rebuilt SDK agent for session ${session.spec.sessionId} after force-release`,
     );
@@ -2082,7 +2084,8 @@ export class AgentRunner implements SessionRuntime {
         session.reasoningTagStream = undefined;
         session.reasoningCarryTagName = undefined;
         session.consecutiveToolFailures = 0;
-        session.toolCallSignatures.length = 0;
+        resetLoopGuardState(session.loopGuard);
+        session.pendingToolCallArgs.clear();
         delete session.lastTurnModelError;
         if (message.messageId !== undefined) {
           session.currentTurnCorrelationId = message.messageId;
@@ -2384,33 +2387,55 @@ export class AgentRunner implements SessionRuntime {
    */
   private makeAfterToolCallHook(session: RunnerSession): AfterToolCallHook {
     return async (ctx) => {
-      // Content-based loop guard — runs regardless of success/failure.
-      const loop = recordToolCall(session.toolCallSignatures, ctx.toolCall.name, ctx.args);
-      if (loop.abort) {
-        this.logRuntime(
-          `session ${session.spec.sessionId}: aborting turn after ${loop.count} identical \`${ctx.toolCall.name}\` tool calls`,
-        );
-        session.agent.abort();
-      }
-
-      // Consecutive-failure guard.
-      if (ctx.isError) {
-        session.consecutiveToolFailures += 1;
-        if (session.consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES) {
-          this.logRuntime(
-            `session ${session.spec.sessionId}: aborting turn after ${session.consecutiveToolFailures} consecutive tool failures`,
-          );
-          session.agent.abort();
-        }
-      } else {
-        session.consecutiveToolFailures = 0;
-      }
-
-      if (loop.reminder) {
-        return { content: appendReminder(ctx.result.content, loop.reminder) };
+      // Handled here — `tool_execution_end` must not apply the guards again.
+      session.pendingToolCallArgs.delete(ctx.toolCall.id);
+      const reminder = this.applyToolResultGuards(session, ctx.toolCall.name, ctx.args, ctx.isError);
+      if (reminder) {
+        return { content: appendReminder(ctx.result.content, reminder) };
       }
       return undefined;
     };
+  }
+
+  /**
+   * Apply both tool-result guards (content-based loop guard, then the
+   * consecutive-failure guard) to one finished tool call, aborting the turn if
+   * either ceiling is reached. Returns the loop-guard advisory to append to the
+   * result, if any. Called from the `afterToolCall` hook for executed calls and
+   * from `tool_execution_end` for calls the SDK failed immediately (which skip
+   * the hook, so no advisory can be attached — but they still count).
+   */
+  private applyToolResultGuards(
+    session: RunnerSession,
+    toolName: string,
+    args: unknown,
+    isError: boolean,
+  ): string | undefined {
+    // Content-based loop guard — runs regardless of success/failure.
+    const loop = recordToolCall(session.loopGuard, toolName, args);
+    if (loop.abort) {
+      this.logRuntime(
+        loop.count >= LOOP_GUARD_ABORT_THRESHOLD
+          ? `session ${session.spec.sessionId}: aborting turn after ${loop.count} identical \`${toolName}\` tool calls`
+          : `session ${session.spec.sessionId}: aborting turn after ${loop.staleStreak} consecutive repeated tool calls (cycle including \`${toolName}\`)`,
+      );
+      session.agent.abort();
+    }
+
+    // Consecutive-failure guard.
+    if (isError) {
+      session.consecutiveToolFailures += 1;
+      if (session.consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES) {
+        this.logRuntime(
+          `session ${session.spec.sessionId}: aborting turn after ${session.consecutiveToolFailures} consecutive tool failures`,
+        );
+        session.agent.abort();
+      }
+    } else {
+      session.consecutiveToolFailures = 0;
+    }
+
+    return loop.reminder;
   }
 
   private makeToolCallCallback(session: RunnerSession): ToolCallCallback {
@@ -4354,10 +4379,20 @@ export class AgentRunner implements SessionRuntime {
       }
 
       case 'tool_execution_start': {
+        session.pendingToolCallArgs.set(event.toolCallId, event.args);
         break;
       }
 
       case 'tool_execution_end': {
+        // A call still pending here never reached `afterToolCall`: the SDK
+        // failed it immediately (unknown tool, invalid args, `beforeToolCall`
+        // block, truncated message). Count it so a loop of identical failing
+        // calls still trips the loop and failure guards.
+        if (session.pendingToolCallArgs.has(event.toolCallId)) {
+          const args = session.pendingToolCallArgs.get(event.toolCallId);
+          session.pendingToolCallArgs.delete(event.toolCallId);
+          this.applyToolResultGuards(session, event.toolName, args, event.isError);
+        }
         const ts = new Date().toISOString();
         const resultText = extractToolResultText(event.result);
         const resultDetails = extractToolResultDetails(event.result);

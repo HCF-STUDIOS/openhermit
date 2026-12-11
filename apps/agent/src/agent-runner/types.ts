@@ -5,6 +5,7 @@ import type { ApprovalRequestStore, AttachmentStorage, AttachmentStore, Internal
 import type { LangfuseClientLike, LangfuseTurnContext } from '../langfuse.js';
 import type { SessionDescriptor } from '../runtime.js';
 import type { ApprovalGate } from './approval-gate.js';
+import type { LoopGuardState } from './loop-guard.js';
 import type { ReasoningTagStreamState, SpeakerTagStreamState } from './message-utils.js';
 import type { ModelErrorKind } from './user-facing-error.js';
 import type { TurnContext } from './turn-context.js';
@@ -104,11 +105,17 @@ export interface RunnerSession extends SessionDescriptor {
    *  when this reaches `MAX_CONSECUTIVE_TOOL_FAILURES` to prevent the
    *  model from looping forever against a broken tool. */
   consecutiveToolFailures: number;
-  /** Sliding window of recent tool-call signatures (`name:sorted-args`) for the
-   *  current turn, used by the content-based loop guard to detect the model
-   *  repeating the same successful call. Reset at turn start. See
-   *  `agent-runner/loop-guard.ts`. */
-  toolCallSignatures: string[];
+  /** Content-based loop-guard state for the current turn: a sliding window of
+   *  recent tool-call signatures (`name:sorted-args`) plus a stale-repeat
+   *  streak, used to detect the model repeating the same call(s). Reset at turn
+   *  start. See `agent-runner/loop-guard.ts`. */
+  loopGuard: LoopGuardState;
+  /** Args of tool calls that have started (`tool_execution_start`) but not yet
+   *  passed through the `afterToolCall` hook, keyed by toolCallId. A call still
+   *  here at `tool_execution_end` was failed immediately by the SDK (unknown
+   *  tool, argument validation, `beforeToolCall` block) and skipped the hook, so
+   *  the runner applies the tool-result guards from the event instead. */
+  pendingToolCallArgs: Map<string, unknown>;
   /** Set at message_end when the turn ended in a model error
    *  (`stopReason==='error'`), cleared at turn start. `runScheduledJob` reads
    *  it so a cron run that produced no reply is recorded as a *failed* run

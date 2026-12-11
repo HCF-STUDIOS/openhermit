@@ -1168,6 +1168,63 @@ test('AgentRunner publishes detailed tool failure messages', async (t) => {
   );
 });
 
+test('AgentRunner loop guard counts immediate tool errors that skip afterToolCall', async (t) => {
+  const { workspace, security } = await createSecurityFixture(t, {
+    secrets: {
+      OPENROUTER_API_KEY: 'test-openrouter-key',
+    },
+  });
+  await security.load();
+
+  // The model keeps calling a tool that does not exist. pi-agent-core fails
+  // each call immediately ("Tool ... not found") without running the
+  // afterToolCall hook, so only the tool_execution_end path can count them.
+  const MAX_CALLS = 40;
+  let streamCalls = 0;
+  const streamFn: StreamFn = async (_model, _context, options) => {
+    if (options?.signal?.aborted) {
+      // Real providers end an aborted request with an `aborted` error event.
+      const stream = createAssistantMessageEventStream();
+      stream.push({
+        type: 'error',
+        reason: 'aborted',
+        error: { ...createAssistantMessage([], 'aborted'), errorMessage: 'Request was aborted' },
+      });
+      return stream;
+    }
+    streamCalls += 1;
+    if (streamCalls > MAX_CALLS) {
+      return createTextResponseStream('giving up');
+    }
+    return createToolCallResponseStream({
+      type: 'toolCall',
+      id: `call-missing-${streamCalls}`,
+      name: 'no_such_tool',
+      arguments: { q: 'same' },
+    });
+  };
+
+  const runner = await AgentRunner.create({ workspace, security, streamFn });
+  await runner.openSession({
+    sessionId: 'cli:loop-guard-immediate',
+    source: { kind: 'cli', interactive: true },
+  });
+  await runner.postMessage('cli:loop-guard-immediate', { text: 'loop please' });
+  await runner.waitForSessionIdle('cli:loop-guard-immediate');
+
+  const failures = runner.events
+    .getBacklog('cli:loop-guard-immediate')
+    .filter((entry) => entry.event.type === 'tool_result' && entry.event.tool === 'no_such_tool');
+  assert.ok(failures.length > 0, 'expected the immediate failures to be published');
+  // Without counting immediate errors neither guard fires and the turn runs
+  // until the stream gives up after MAX_CALLS.
+  assert.ok(
+    streamCalls < MAX_CALLS,
+    `expected the loop guard to abort the turn, but the model was called ${streamCalls} times`,
+  );
+  assert.ok(failures.length <= 12, `expected abort by the 12th identical call, saw ${failures.length}`);
+});
+
 test('AgentRunner rebuilds and reuses persisted session index across restarts', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
