@@ -150,13 +150,18 @@ class E2BExecBackend implements ExecBackend {
     // Concurrent callers (parallel tool calls, or a turn that started after
     // an interrupted one abandoned its cold start) share one bring-up rather
     // than each creating a sandbox and racing to persist its id.
-    if (this.ensureInFlight) return this.ensureInFlight;
-    const pending = this.ensureSandbox();
-    this.ensureInFlight = pending;
-    try {
-      await pending;
-    } finally {
-      if (this.ensureInFlight === pending) this.ensureInFlight = null;
+    if (!this.ensureInFlight) {
+      const pending = this.ensureSandbox();
+      this.ensureInFlight = pending;
+      void pending
+        .finally(() => { if (this.ensureInFlight === pending) this.ensureInFlight = null; })
+        .catch(() => undefined);
+    }
+    await this.ensureInFlight;
+    // shutdown()/invalidation can clear the handle while the bring-up is
+    // still running its post-create hooks; don't report success without one.
+    if (!this.sandbox) {
+      throw new Error('Sandbox was shut down while it was starting; retry the command.');
     }
   }
 
