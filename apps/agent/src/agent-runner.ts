@@ -80,7 +80,6 @@ import {
   reasoningStreamUnclosedTag,
   serializeDetails,
 } from './agent-runner/message-utils.js';
-import { streamSimple } from '@earendil-works/pi-ai/compat';
 import { replaceConversation, replaceSystemHead, splitSystemMessages } from './agent-runner/system-message.js';
 import {
   createFallbackDescription,
@@ -96,6 +95,7 @@ import { buildUserFacingModelError, classifyModelError, isStreamCutError } from 
 import type { ModelErrorKind } from './agent-runner/user-facing-error.js';
 import { withAmikoTwinAttribution } from './agent-runner/amiko-attribution.js';
 import { withStreamIdleTimeout } from './agent-runner/stream-idle-timeout.js';
+import { withModelHooks } from './agent-runner/model-hooks.js';
 import { withStreamRetry } from './agent-runner/stream-retry.js';
 import { resolveContextOverflowMaxRetries, shrinkMessagesForRetry } from './agent-runner/context-overflow.js';
 import { attachTurnContextNote, formatTurnContextNote } from './agent-runner/turn-context.js';
@@ -3406,7 +3406,7 @@ export class AgentRunner implements SessionRuntime {
       : input.extraSystemPrompt
         ? `${baseSystemPrompt}\n\n${input.extraSystemPrompt}`.trim()
         : baseSystemPrompt;
-    const streamFn = createLangfuseTracedStreamFn(
+    const tracedStreamFn = createLangfuseTracedStreamFn(
       this.options.langfuse,
       // Idle timeout is innermost so it guards the raw provider stream (a
       // hung SSE that never emits a byte) directly; the attribution wrappers
@@ -3421,6 +3421,13 @@ export class AgentRunner implements SessionRuntime {
       ),
       input.langfuseTurnContext ?? { currentTrace: undefined },
     );
+    // Plugin model hooks wrap the traced call so a `model.before` rewrite is
+    // what Langfuse records and what the provider receives.
+    const streamFn = withModelHooks(tracedStreamFn, {
+      bus: this.bus,
+      agentId: this.scope.agentId,
+      sessionId: input.contextSessionId,
+    });
 
     const resolvedModel = resolveModel(input.config);
     // When the user didn't pick a thinking level but the model is a
@@ -3440,7 +3447,7 @@ export class AgentRunner implements SessionRuntime {
         thinkingLevel,
       },
       sessionId: input.agentSessionId,
-      streamFn: streamFn ?? streamSimple,
+      streamFn,
       getApiKey: (provider) => this.resolveApiKey(provider),
       transformContext: (messages, signal) =>
         this.transformContext(
