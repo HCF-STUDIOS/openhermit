@@ -236,11 +236,28 @@ class E2BExecBackend implements ExecBackend {
         ...((await this.context.passThroughEnvProvider?.()) ?? {}),
         ...(opts?.env ?? {}),
       };
-      const result = await this.sandbox!.commands.run(command, {
+      const runOpts = {
         cwd: opts?.cwd ?? this.agentHome,
         timeoutMs: this.timeoutMs,
         ...(Object.keys(passEnv).length > 0 ? { envs: passEnv } : {}),
-      });
+      };
+      const signal = opts?.signal;
+      let result;
+      if (signal) {
+        // Run as a handle so an interrupted turn can SIGKILL the command
+        // instead of leaving it running in the sandbox.
+        const handle = await this.sandbox!.commands.run(command, { ...runOpts, background: true });
+        const onAbort = () => { void handle.kill().catch(() => {}); };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          result = await handle.wait();
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+        }
+      } else {
+        result = await this.sandbox!.commands.run(command, runOpts);
+      }
       return {
         stdout: result.stdout,
         stderr: result.stderr,

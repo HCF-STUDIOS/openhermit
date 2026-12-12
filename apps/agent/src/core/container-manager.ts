@@ -56,7 +56,7 @@ export interface DockerCommandResult {
 }
 
 export interface DockerRunner {
-  run(args: string[], timeoutMs?: number): Promise<DockerCommandResult>;
+  run(args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<DockerCommandResult>;
 }
 
 class DockerCliRunner implements DockerRunner {
@@ -66,7 +66,7 @@ class DockerCliRunner implements DockerRunner {
       'docker',
   ) {}
 
-  async run(args: string[], timeoutMs?: number): Promise<DockerCommandResult> {
+  async run(args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<DockerCommandResult> {
     const startedAt = Date.now();
 
     return new Promise<DockerCommandResult>((resolve, reject) => {
@@ -85,6 +85,13 @@ class DockerCliRunner implements DockerRunner {
             child.kill('SIGKILL');
           }, timeoutMs)
         : undefined;
+
+      // Killing the `docker exec` client ends the wait; without a TTY the
+      // in-container process may outlive it, so this is best-effort.
+      const onAbort = () => child.kill('SIGKILL');
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+      child.on('close', () => signal?.removeEventListener('abort', onAbort));
 
       child.stdout.on('data', (chunk) => stdoutBuf.append(chunk.toString()));
       child.stderr.on('data', (chunk) => stderrBuf.append(chunk.toString()));
@@ -359,6 +366,7 @@ export class DockerContainerManager {
     command: string,
     cwd?: string,
     env?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<ContainerProcessResult> {
     const name = this.containerName('workspace');
 
@@ -388,7 +396,7 @@ export class DockerContainerManager {
     const execArgs = cwd
       ? ['exec', ...envArgs, '-w', cwd, name, 'sh', '-lc', command]
       : ['exec', ...envArgs, name, 'sh', '-lc', command];
-    const result = await this.docker.run(execArgs, 300_000);
+    const result = await this.docker.run(execArgs, 300_000, signal);
     const parsedOutput = parseStructuredOutput(result.stdout);
 
     return {

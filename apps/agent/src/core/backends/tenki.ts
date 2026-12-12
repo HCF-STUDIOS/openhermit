@@ -228,6 +228,9 @@ export class TenkiExecBackend implements ExecBackend {
         ...(opts?.env ?? {}),
       };
       const controller = new AbortController();
+      const onAbort = () => controller.abort(new Error('Command aborted'));
+      if (opts?.signal?.aborted) onAbort();
+      else opts?.signal?.addEventListener('abort', onAbort, { once: true });
       const handle = this.session!.run(['sh', '-c', command], {
         cwd,
         timeoutMs: this.timeoutMs,
@@ -246,6 +249,7 @@ export class TenkiExecBackend implements ExecBackend {
         ]);
       } finally {
         if (timer) clearTimeout(timer);
+        opts?.signal?.removeEventListener('abort', onAbort);
       }
       if (result === timeout) {
         // Give the guest time to return buffered output before abandoning a stalled stream.
