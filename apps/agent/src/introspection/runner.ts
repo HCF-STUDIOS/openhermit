@@ -51,6 +51,17 @@ export const resolveIntrospectionConfig = (config: AgentConfig): IntrospectionCo
   ...(config.memory.introspection ?? {}),
 });
 
+/**
+ * Agent config for the introspection side-agent. `introspection.model`, when
+ * set, swaps the model id on the agent's own provider (same credentials,
+ * base_url and api), so a cheaper sibling model can do memory upkeep.
+ */
+export const resolveIntrospectionAgentConfig = (config: AgentConfig): AgentConfig => {
+  const override = resolveIntrospectionConfig(config).model?.trim();
+  if (!override || override === config.model.model) return config;
+  return { ...config, model: { ...config.model, model: override } };
+};
+
 export async function runIntrospection(input: IntrospectionInput): Promise<IntrospectionResult> {
   const introspectionConfig = resolveIntrospectionConfig(input.config);
   const ts = () => new Date().toISOString();
@@ -116,7 +127,7 @@ export async function runIntrospection(input: IntrospectionInput): Promise<Intro
 
     // Create introspection agent
     const agent = await input.createAgent({
-      config: input.config,
+      config: resolveIntrospectionAgentConfig(input.config),
       agentSessionId: `${input.sessionId}:introspection`,
       contextSessionId: input.sessionId,
       extraSystemPrompt: INTROSPECTION_SYSTEM_PROMPT,
