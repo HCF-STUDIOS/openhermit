@@ -59,7 +59,7 @@ export interface DockerRunner {
   run(args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<DockerCommandResult>;
 }
 
-class DockerCliRunner implements DockerRunner {
+export class DockerCliRunner implements DockerRunner {
   constructor(
     private readonly binary =
       process.env.OPENHERMIT_DOCKER_BIN ??
@@ -68,6 +68,9 @@ class DockerCliRunner implements DockerRunner {
 
   async run(args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<DockerCommandResult> {
     const startedAt = Date.now();
+    // Never spawn for an already-interrupted caller: a `docker exec` client
+    // killed right after spawn may still have started the command.
+    if (signal?.aborted) throw new Error('Command aborted');
 
     return new Promise<DockerCommandResult>((resolve, reject) => {
       const child = spawn(this.binary, args, {
@@ -89,8 +92,7 @@ class DockerCliRunner implements DockerRunner {
       // Killing the `docker exec` client ends the wait; without a TTY the
       // in-container process may outlive it, so this is best-effort.
       const onAbort = () => child.kill('SIGKILL');
-      if (signal?.aborted) onAbort();
-      else signal?.addEventListener('abort', onAbort, { once: true });
+      signal?.addEventListener('abort', onAbort, { once: true });
       child.on('close', () => signal?.removeEventListener('abort', onAbort));
 
       child.stdout.on('data', (chunk) => stdoutBuf.append(chunk.toString()));

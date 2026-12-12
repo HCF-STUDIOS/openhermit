@@ -212,6 +212,9 @@ class DaytonaExecBackend implements ExecBackend {
         ...((await this.context.passThroughEnvProvider?.()) ?? {}),
         ...(opts?.env ?? {}),
       };
+      // Daytona has no kill API, so the only safe interrupt point is before
+      // launch: env resolution above is async and an abort may have landed.
+      if (opts?.signal?.aborted) throw new Error('Command aborted');
       const response = await this.sandbox!.process.executeCommand(
         command,
         opts?.cwd ?? this.agentHome,
