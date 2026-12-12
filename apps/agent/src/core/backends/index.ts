@@ -5,3 +5,4 @@ import './docker.js';
 import './e2b.js';
 import './daytona.js';
 import './tenki.js';
+import './floo.js';
