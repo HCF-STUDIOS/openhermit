@@ -42,7 +42,9 @@ import {
   type SyncSkillEntry,
 } from './core/index.js';
 import { ApprovalGate } from './agent-runner/approval-gate.js';
+import { LOOP_GUARD_ABORT_THRESHOLD, appendReminder, createLoopGuardState, recordToolCall, resetLoopGuardState } from './agent-runner/loop-guard.js';
 import { buildSystemPrompt } from './agent-runner/prompt.js';
+import { recoverInterruptedToolCalls } from './agent-runner/tool-call-recovery.js';
 import { AgentEventBus } from './events.js';
 import { buildSessionSummaries, createPersistedSessionIndexEntry } from './agent-runner/session-index.js';
 import type { AgentRunnerOptions, RunnerSession } from './agent-runner/types.js';
@@ -159,6 +161,11 @@ const MAX_CONSECUTIVE_TOOL_FAILURES = 15;
  *  `context_too_long` error (env-overridable, 0 disables). Resolved once at
  *  module load. */
 const CONTEXT_OVERFLOW_MAX_RETRIES = resolveContextOverflowMaxRetries();
+
+/** Experimental code-mode (`run_code`) feature flag, resolved once at module
+ *  load. Off unless `OPENHERMIT_CODE_MODE` is a truthy value. See
+ *  docs/code-mode-design.md. */
+const CODE_MODE_ENABLED = /^(1|true|yes|on)$/i.test(process.env.OPENHERMIT_CODE_MODE ?? '');
 
 const addUserIdToList = (existing: string[], userId: string | undefined): string[] => {
   if (!userId) return existing;
@@ -1129,7 +1136,7 @@ export class AgentRunner implements SessionRuntime {
       resolvedUserName,
       resolvedChannel,
       resolvedChannelUserId,
-      async (ctx) => (session ? this.makeAfterToolCallHook(session)(ctx) : undefined),
+      async (ctx) => (session ? this.makeAfterToolCallHook(session, () => agent)(ctx) : undefined),
     );
     session = {
       spec: effectiveSpec,
@@ -1148,6 +1155,8 @@ export class AgentRunner implements SessionRuntime {
       completedTurnCount: persisted?.completedTurnCount ?? 0,
       consecutiveToolFailures: 0,
       contextOverflowRetriesRemaining: 0,
+      loopGuard: createLoopGuardState(),
+      pendingToolCallArgs: new Map(),
       ...(persisted?.description ? { description: persisted.description } : {}),
       ...(persisted?.descriptionSource
         ? { descriptionSource: persisted.descriptionSource }
@@ -1744,7 +1753,7 @@ export class AgentRunner implements SessionRuntime {
       session.resolvedUserName,
       session.resolvedChannel,
       session.resolvedChannelUserId,
-      this.makeAfterToolCallHook(session),
+      this.makeAfterToolCallHook(session, () => freshAgent),
     );
     freshAgent.state.messages.push(...previousMessages);
 
@@ -1757,6 +1766,8 @@ export class AgentRunner implements SessionRuntime {
     session.agent = freshAgent;
     // The wedged turn is over; the next message starts a clean turn.
     session.consecutiveToolFailures = 0;
+    resetLoopGuardState(session.loopGuard);
+    session.pendingToolCallArgs.clear();
     this.logRuntime(
       `turn watchdog: rebuilt SDK agent for session ${session.spec.sessionId} after force-release`,
     );
@@ -2113,6 +2124,8 @@ export class AgentRunner implements SessionRuntime {
         session.contextOverflowRetriesRemaining = CONTEXT_OVERFLOW_MAX_RETRIES;
         delete session.pendingContextOverflowRetry;
         delete session.contextOverflowRetryInFlight;
+        resetLoopGuardState(session.loopGuard);
+        session.pendingToolCallArgs.clear();
         delete session.lastTurnModelError;
         if (message.messageId !== undefined) {
           session.currentTurnCorrelationId = message.messageId;
@@ -2420,26 +2433,79 @@ export class AgentRunner implements SessionRuntime {
   }
 
   /**
-   * Per-tool-result hook: track consecutive failures and abort the turn once
-   * they reach {@link MAX_CONSECUTIVE_TOOL_FAILURES}, so the model can't loop
-   * forever against a broken tool. Extracted so both the session-open path and
-   * {@link rebuildSessionAgent} wire identical behavior onto the agent.
+   * Per-tool-result hook. Two independent guards run here:
+   *
+   * 1. Consecutive-failure guard — abort the turn once failures reach
+   *    {@link MAX_CONSECUTIVE_TOOL_FAILURES}, so the model can't loop forever
+   *    against a broken tool.
+   * 2. Content-based loop guard — detect the model repeating the *same
+   *    successful* call (same name + identical args) within the turn, which
+   *    returns no new information and burns the context window. Escalating
+   *    advisories are appended to the offending result; the turn is aborted at
+   *    the hard ceiling. See `agent-runner/loop-guard.ts`.
+   *
+   * Extracted so both the session-open path and {@link rebuildSessionAgent}
+   * wire identical behavior onto the agent.
+   *
+   * `owner` returns the agent this hook was wired onto. After a watchdog
+   * force-release the abandoned agent keeps its hook, and a tool on it may
+   * still finish later; such a stale result must not advance the replacement
+   * turn's guards or abort the replacement agent, so it is ignored.
    */
-  private makeAfterToolCallHook(session: RunnerSession): AfterToolCallHook {
+  private makeAfterToolCallHook(session: RunnerSession, owner: () => Agent | undefined): AfterToolCallHook {
     return async (ctx) => {
-      if (ctx.isError) {
-        session.consecutiveToolFailures += 1;
-        if (session.consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES) {
-          this.logRuntime(
-            `session ${session.spec.sessionId}: aborting turn after ${session.consecutiveToolFailures} consecutive tool failures`,
-          );
-          session.agent.abort();
-        }
-      } else {
-        session.consecutiveToolFailures = 0;
+      if (owner() !== session.agent) {
+        return undefined;
+      }
+      // Handled here — `tool_execution_end` must not apply the guards again.
+      session.pendingToolCallArgs.delete(ctx.toolCall.id);
+      const reminder = this.applyToolResultGuards(session, ctx.toolCall.name, ctx.args, ctx.isError);
+      if (reminder) {
+        return { content: appendReminder(ctx.result.content, reminder) };
       }
       return undefined;
     };
+  }
+
+  /**
+   * Apply both tool-result guards (content-based loop guard, then the
+   * consecutive-failure guard) to one finished tool call, aborting the turn if
+   * either ceiling is reached. Returns the loop-guard advisory to append to the
+   * result, if any. Called from the `afterToolCall` hook for executed calls and
+   * from `tool_execution_end` for calls the SDK failed immediately (which skip
+   * the hook, so no advisory can be attached — but they still count).
+   */
+  private applyToolResultGuards(
+    session: RunnerSession,
+    toolName: string,
+    args: unknown,
+    isError: boolean,
+  ): string | undefined {
+    // Content-based loop guard — runs regardless of success/failure.
+    const loop = recordToolCall(session.loopGuard, toolName, args);
+    if (loop.abort) {
+      this.logRuntime(
+        loop.count >= LOOP_GUARD_ABORT_THRESHOLD
+          ? `session ${session.spec.sessionId}: aborting turn after ${loop.count} identical \`${toolName}\` tool calls`
+          : `session ${session.spec.sessionId}: aborting turn after ${loop.staleStreak} consecutive repeated tool calls (cycle including \`${toolName}\`)`,
+      );
+      session.agent.abort();
+    }
+
+    // Consecutive-failure guard.
+    if (isError) {
+      session.consecutiveToolFailures += 1;
+      if (session.consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES) {
+        this.logRuntime(
+          `session ${session.spec.sessionId}: aborting turn after ${session.consecutiveToolFailures} consecutive tool failures`,
+        );
+        session.agent.abort();
+      }
+    } else {
+      session.consecutiveToolFailures = 0;
+    }
+
+    return loop.reminder;
   }
 
   private makeToolCallCallback(session: RunnerSession): ToolCallCallback {
@@ -3009,6 +3075,7 @@ export class AgentRunner implements SessionRuntime {
           }
         })(),
         execBackendManager: execManager,
+        ...(CODE_MODE_ENABLED ? { codeModeEnabled: true } : {}),
         onExec: () => this.resetWorkspaceIdleTimer(input.config.exec?.lifecycle),
         ...(this.channelOutbound.size > 0 ? { channelOutbound: this.channelOutbound } : {}),
         scheduleStore: this.store.schedules,
@@ -3665,12 +3732,19 @@ export class AgentRunner implements SessionRuntime {
       knownToolCallIds.add(tr.toolCallId);
     }
 
+    // Mirror post-pass: synthesize a risk-graded error result for every tool
+    // call an interrupted turn left unanswered (process died after the call was
+    // persisted but before its result). Runs AFTER the orphaned-result pass above
+    // so synthetic calls it created are answered too. Only ever adds a result, so
+    // it cannot regress the request-path wire repairs. See `tool-call-recovery.ts`.
+    const recovered = recoverInterruptedToolCalls(messages);
+
     this.logRuntime(
-      `[${sessionId}] resumed with ${messages.length} messages from DB`
+      `[${sessionId}] resumed with ${recovered.length} messages from DB`
       + (compactionSummary ? ' (with compaction summary)' : ''),
     );
 
-    return messages;
+    return recovered;
   }
 
   private async transformContext(
@@ -4411,10 +4485,20 @@ export class AgentRunner implements SessionRuntime {
       }
 
       case 'tool_execution_start': {
+        session.pendingToolCallArgs.set(event.toolCallId, event.args);
         break;
       }
 
       case 'tool_execution_end': {
+        // A call still pending here never reached `afterToolCall`: the SDK
+        // failed it immediately (unknown tool, invalid args, `beforeToolCall`
+        // block, truncated message). Count it so a loop of identical failing
+        // calls still trips the loop and failure guards.
+        if (session.pendingToolCallArgs.has(event.toolCallId)) {
+          const args = session.pendingToolCallArgs.get(event.toolCallId);
+          session.pendingToolCallArgs.delete(event.toolCallId);
+          this.applyToolResultGuards(session, event.toolName, args, event.isError);
+        }
         const ts = new Date().toISOString();
         const resultText = extractToolResultText(event.result);
         const resultDetails = extractToolResultDetails(event.result);

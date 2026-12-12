@@ -1168,6 +1168,63 @@ test('AgentRunner publishes detailed tool failure messages', async (t) => {
   );
 });
 
+test('AgentRunner loop guard counts immediate tool errors that skip afterToolCall', async (t) => {
+  const { workspace, security } = await createSecurityFixture(t, {
+    secrets: {
+      OPENROUTER_API_KEY: 'test-openrouter-key',
+    },
+  });
+  await security.load();
+
+  // The model keeps calling a tool that does not exist. pi-agent-core fails
+  // each call immediately ("Tool ... not found") without running the
+  // afterToolCall hook, so only the tool_execution_end path can count them.
+  const MAX_CALLS = 40;
+  let streamCalls = 0;
+  const streamFn: StreamFn = async (_model, _context, options) => {
+    if (options?.signal?.aborted) {
+      // Real providers end an aborted request with an `aborted` error event.
+      const stream = createAssistantMessageEventStream();
+      stream.push({
+        type: 'error',
+        reason: 'aborted',
+        error: { ...createAssistantMessage([], 'aborted'), errorMessage: 'Request was aborted' },
+      });
+      return stream;
+    }
+    streamCalls += 1;
+    if (streamCalls > MAX_CALLS) {
+      return createTextResponseStream('giving up');
+    }
+    return createToolCallResponseStream({
+      type: 'toolCall',
+      id: `call-missing-${streamCalls}`,
+      name: 'no_such_tool',
+      arguments: { q: 'same' },
+    });
+  };
+
+  const runner = await AgentRunner.create({ workspace, security, streamFn });
+  await runner.openSession({
+    sessionId: 'cli:loop-guard-immediate',
+    source: { kind: 'cli', interactive: true },
+  });
+  await runner.postMessage('cli:loop-guard-immediate', { text: 'loop please' });
+  await runner.waitForSessionIdle('cli:loop-guard-immediate');
+
+  const failures = runner.events
+    .getBacklog('cli:loop-guard-immediate')
+    .filter((entry) => entry.event.type === 'tool_result' && entry.event.tool === 'no_such_tool');
+  assert.ok(failures.length > 0, 'expected the immediate failures to be published');
+  // Without counting immediate errors neither guard fires and the turn runs
+  // until the stream gives up after MAX_CALLS.
+  assert.ok(
+    streamCalls < MAX_CALLS,
+    `expected the loop guard to abort the turn, but the model was called ${streamCalls} times`,
+  );
+  assert.ok(failures.length <= 12, `expected abort by the 12th identical call, saw ${failures.length}`);
+});
+
 test('AgentRunner rebuilds and reuses persisted session index across restarts', async (t) => {
   const { workspace, security } = await createSecurityFixture(t, {
     secrets: {
@@ -2327,6 +2384,72 @@ test('turn watchdog rebuilds the SDK agent so the session recovers without a res
     'the rebuilt agent replied to the follow-up message',
   );
   assert.equal(calls, 2, 'the follow-up ran a fresh stream call on the rebuilt agent');
+});
+
+test('afterToolCall hook from an abandoned (force-released) agent does not touch the replacement turn', async (t) => {
+  const { workspace, security } = await createSecurityFixture(t, {
+    secrets: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+  });
+  await security.load();
+
+  const runner = await AgentRunner.create({
+    workspace,
+    security,
+    streamFn: createSequentialStreamFn([]),
+  });
+  await runner.openSession({
+    sessionId: 'cli:stale-hook',
+    source: { kind: 'cli', interactive: true },
+  });
+
+  type HookCtx = {
+    toolCall: { id: string; name: string };
+    args: unknown;
+    isError: boolean;
+    result: { content: Array<{ type: 'text'; text: string }> };
+  };
+  const internals = runner as unknown as {
+    sessions: Map<string, {
+      agent: { abort: () => void };
+      loopGuard: { window: string[]; staleStreak: number };
+      pendingToolCallArgs: Map<string, unknown>;
+      consecutiveToolFailures: number;
+    }>;
+    makeAfterToolCallHook: (
+      session: unknown,
+      owner: () => unknown,
+    ) => (ctx: HookCtx) => Promise<unknown>;
+  };
+  const session = internals.sessions.get('cli:stale-hook');
+  assert.ok(session);
+  let aborts = 0;
+  session.agent.abort = () => {
+    aborts += 1;
+  };
+  session.pendingToolCallArgs.set('call-current', { q: 1 });
+
+  const abandonedAgent = {};
+  const staleHook = internals.makeAfterToolCallHook.call(runner, session, () => abandonedAgent);
+  const ctx = (id: string): HookCtx => ({
+    toolCall: { id, name: 'probe' },
+    args: { q: 1 },
+    isError: true,
+    result: { content: [{ type: 'text', text: 'late' }] },
+  });
+  for (let i = 0; i < 20; i += 1) {
+    assert.equal(await staleHook(ctx('call-current')), undefined);
+  }
+  assert.deepEqual(session.loopGuard.window, []);
+  assert.equal(session.consecutiveToolFailures, 0);
+  assert.equal(session.pendingToolCallArgs.has('call-current'), true);
+  assert.equal(aborts, 0);
+
+  // The hook bound to the current agent still applies the guards.
+  const liveHook = internals.makeAfterToolCallHook.call(runner, session, () => session.agent);
+  await liveHook(ctx('call-current'));
+  assert.equal(session.loopGuard.window.length, 1);
+  assert.equal(session.consecutiveToolFailures, 1);
+  assert.equal(session.pendingToolCallArgs.has('call-current'), false);
 });
 
 test('AgentRunner.postMessage dedupes concurrent re-deliveries of the same messageId', async (t) => {
