@@ -80,7 +80,12 @@ export interface ModelTurnPayload {
   agentId: string;
   sessionId: string;
   turnIndex: number;
-  /** Snapshot of the message list being sent to the model. Read-only for `before`. */
+  /**
+   * `before`: the messages about to be sent; a transform hook may return a
+   * rewritten list, which is what the provider receives.
+   * `after`: the sent messages followed by the model's final assistant
+   * message (including an error/aborted one).
+   */
   messages: Message[];
 }
 
@@ -278,6 +283,12 @@ export class AgentEventBus {
    * `plugin.error@v1` unless the offending hook itself is on
    * `plugin.error@v1` (avoids recursion).
    */
+  /** True when at least one handler is subscribed — lets hot paths skip
+   *  building payloads nobody will read. */
+  hasSubscribers(event: AgentEventName): boolean {
+    return (this.subscriptions.get(event)?.length ?? 0) > 0;
+  }
+
   async emit<E extends AgentEventName>(event: E, payload: AgentEventMap[E]): Promise<void> {
     if (EVENT_SHAPES[event] !== 'listener') {
       throw new Error(`emit() is for listener events; ${event} is ${EVENT_SHAPES[event]} — use transform()/veto().`);

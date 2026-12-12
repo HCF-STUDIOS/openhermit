@@ -259,7 +259,7 @@ Owner or admin routes:
 - `/api/agents/{agentId}/schedules`
 - `/api/agents/{agentId}/sandboxes` — list / add / remove sandbox rows. See [sandbox-model.md](sandbox-model.md).
 - `/api/agents/{agentId}/members` — list / add / remove memberships. See [user-model.md](user-model.md#adding-members).
-- `/api/agents/{agentId}/security` — read / overwrite the agent security policy (`access`, autonomy, approvals).
+- `/api/agents/{agentId}/security` — read / overwrite the agent security policy (`access`, `access_token`, `channel_tokens`). Tool approvals are policy rows, not part of this document.
 - `/api/agents/{agentId}/instructions` — CRUD on per-agent system-prompt sections (owner or admin)
 
 Admin fan-out:

@@ -80,7 +80,6 @@ import {
   reasoningStreamUnclosedTag,
   serializeDetails,
 } from './agent-runner/message-utils.js';
-import { streamSimple } from '@earendil-works/pi-ai/compat';
 import { replaceConversation, replaceSystemHead, splitSystemMessages } from './agent-runner/system-message.js';
 import {
   createFallbackDescription,
@@ -96,6 +95,7 @@ import { buildUserFacingModelError, classifyModelError, isStreamCutError } from 
 import type { ModelErrorKind } from './agent-runner/user-facing-error.js';
 import { withAmikoTwinAttribution } from './agent-runner/amiko-attribution.js';
 import { withStreamIdleTimeout } from './agent-runner/stream-idle-timeout.js';
+import { withModelHooks } from './agent-runner/model-hooks.js';
 import { withStreamRetry } from './agent-runner/stream-retry.js';
 import { resolveContextOverflowMaxRetries, shrinkMessagesForRetry } from './agent-runner/context-overflow.js';
 import { attachTurnContextNote, formatTurnContextNote } from './agent-runner/turn-context.js';
@@ -122,7 +122,7 @@ import {
   getContextCompactionMaxTokens,
   truncateToolResults,
 } from './agent-runner/context-compaction.js';
-import { buildToolResultPreview, persistToolResult, rehydrateRecentToolResults } from './agent-runner/tool-result-persistence.js';
+import { buildToolResultPreview, loadToolResult, persistToolResult, rehydrateRecentToolResults } from './agent-runner/tool-result-persistence.js';
 import { createWebProvider, type WebProvider } from './web/index.js';
 import { ResearchOrchestrator } from './research/index.js';
 import type { ResearchPhaseCallInput } from './research/model-phase.js';
@@ -813,6 +813,24 @@ export class AgentRunner implements SessionRuntime {
    * cache entry: a future sandbox rebuild may invalidate it, in which
    * case tools re-materialize on demand.
    */
+  /**
+   * Backs `tool_result_read`. Only results that are part of THIS session's
+   * live transcript are readable: tool-call ids are per-agent blob keys, so
+   * without this check one session (e.g. a guest's) could read another
+   * session's offloaded output by id.
+   */
+  async readSessionToolResult(sessionId: string, toolCallId: string): Promise<string | null> {
+    const messages = this.sessions.get(sessionId)?.agent.state.messages ?? [];
+    const inSession = messages.some(
+      (m) => m.role === 'toolResult' && (m as { toolCallId?: string }).toolCallId === toolCallId,
+    );
+    if (!inSession) return null;
+    return loadToolResult(this.options.workspace, toolCallId, {
+      ...(this.options.toolResultStore ? { store: this.options.toolResultStore } : {}),
+      agentId: this.scope.agentId,
+    });
+  }
+
   async materializeAttachmentToSandbox(input: {
     sessionId: string;
     attachmentId: string;
@@ -1110,7 +1128,6 @@ export class AgentRunner implements SessionRuntime {
     }
 
     const approvalGate = new ApprovalGate();
-    const approvedCache = new Set<string>();
     const isOwnerInteractive = effectiveSpec.source.interactive && resolvedUserRole === 'owner';
     const approvalCallback = isOwnerInteractive
       ? this.makeApprovalCallback(effectiveSpec.sessionId, approvalGate)
@@ -1129,7 +1146,6 @@ export class AgentRunner implements SessionRuntime {
 
         return this.makeToolCallCallback(session)(...args);
       },
-      approvedCache,
       langfuseTurnContext,
       resolvedUserRole,
       resolvedUserId,
@@ -1746,7 +1762,6 @@ export class AgentRunner implements SessionRuntime {
       config,
       approvalCallback,
       this.makeToolCallCallback(session),
-      undefined,
       session.langfuseTurnContext,
       session.resolvedUserRole,
       session.resolvedUserId,
@@ -2964,7 +2979,6 @@ export class AgentRunner implements SessionRuntime {
     config: AgentConfig,
     approvalCallback?: ApprovalCallback,
     onToolCall?: ToolCallCallback,
-    approvedCache?: Set<string>,
     langfuseTurnContext?: LangfuseTurnContext,
     userRole?: UserRole,
     userId?: string,
@@ -2979,7 +2993,6 @@ export class AgentRunner implements SessionRuntime {
       contextSessionId: spec.sessionId,
       ...(spec.source.interactive && approvalCallback ? { approvalCallback } : {}),
       ...(onToolCall ? { onToolCall } : {}),
-      ...(approvedCache ? { approvedCache } : {}),
       ...(langfuseTurnContext ? { langfuseTurnContext } : {}),
       ...(userRole ? { userRole } : {}),
       ...(userId ? { userId } : {}),
@@ -2998,7 +3011,6 @@ export class AgentRunner implements SessionRuntime {
     agentSessionId: string;
     contextSessionId: string;
     approvalCallback?: ApprovalCallback;
-    approvedCache?: Set<string>;
     onToolCall?: ToolCallCallback;
     extraSystemPrompt?: string;
     /**
@@ -3084,6 +3096,8 @@ export class AgentRunner implements SessionRuntime {
         ...(this.options.attachmentStore ? { attachmentStore: this.options.attachmentStore } : {}),
         ...(this.options.attachmentStorage ? { attachmentStorage: this.options.attachmentStorage } : {}),
         materializeAttachment: (mat) => this.materializeAttachmentToSandbox(mat),
+        readToolResult: (toolCallId: string) =>
+          this.readSessionToolResult(input.contextSessionId, toolCallId),
         ...((this.options.attachmentStore && this.options.attachmentStorage)
           ? {
               uploadSandboxAttachment: (req: { path: string; name?: string }) =>
@@ -3096,7 +3110,6 @@ export class AgentRunner implements SessionRuntime {
             }
           : {}),
         ...(input.approvalCallback ? { approvalCallback: input.approvalCallback } : {}),
-        ...(input.approvedCache ? { approvedCache: input.approvedCache } : {}),
         ...(input.onToolCall ? { onToolCall: input.onToolCall } : {}),
         ...(input.sourceKind ? { sourceKind: input.sourceKind } : {}),
         ...(() => {
@@ -3124,7 +3137,7 @@ export class AgentRunner implements SessionRuntime {
       const wrapToolset = (ts: Toolset): Toolset => ({
         ...ts,
         tools: ts.tools.map((tool) =>
-          withApproval(tool, this.options.security, input.approvalCallback, input.onToolCall, input.approvedCache, toolHookCtx),
+          withApproval(tool, input.approvalCallback, input.onToolCall, toolHookCtx),
         ),
       });
 
@@ -3386,7 +3399,7 @@ export class AgentRunner implements SessionRuntime {
       : input.extraSystemPrompt
         ? `${baseSystemPrompt}\n\n${input.extraSystemPrompt}`.trim()
         : baseSystemPrompt;
-    const streamFn = createLangfuseTracedStreamFn(
+    const tracedStreamFn = createLangfuseTracedStreamFn(
       this.options.langfuse,
       // Idle timeout is innermost so it guards the raw provider stream (a
       // hung SSE that never emits a byte) directly; the attribution wrappers
@@ -3401,6 +3414,13 @@ export class AgentRunner implements SessionRuntime {
       ),
       input.langfuseTurnContext ?? { currentTrace: undefined },
     );
+    // Plugin model hooks wrap the traced call so a `model.before` rewrite is
+    // what Langfuse records and what the provider receives.
+    const streamFn = withModelHooks(tracedStreamFn, {
+      bus: this.bus,
+      agentId: this.scope.agentId,
+      sessionId: input.contextSessionId,
+    });
 
     const resolvedModel = resolveModel(input.config);
     // When the user didn't pick a thinking level but the model is a
@@ -3420,7 +3440,7 @@ export class AgentRunner implements SessionRuntime {
         thinkingLevel,
       },
       sessionId: input.agentSessionId,
-      streamFn: streamFn ?? streamSimple,
+      streamFn,
       getApiKey: (provider) => this.resolveApiKey(provider),
       transformContext: (messages, signal) =>
         this.transformContext(
@@ -3846,7 +3866,7 @@ export class AgentRunner implements SessionRuntime {
     // Rehydrate the most recent tool results from disk to a larger inline
     // preview: the just-produced outputs are what the model is actively
     // reasoning about, so keep them near-verbatim (older results stay at the
-    // small production preview, full text always fetchable via read_file).
+    // small production preview, full text always fetchable via tool_result_read).
     // `protectedIndices` exempts the expanded results from the truncation cap
     // below so the larger preview survives.
     const { messages: rehydratedMessages, protectedIndices } =

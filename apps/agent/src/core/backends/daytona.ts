@@ -104,8 +104,32 @@ class DaytonaExecBackend implements ExecBackend {
     this.files.ensureSandbox = () => this.ensure();
   }
 
+  /** Single in-flight bring-up, shared by concurrent callers. */
+  private ensureInFlight: Promise<void> | null = null;
+
   async ensure(): Promise<void> {
+    // `this.sandbox` is set before the post-ensure hooks run, so a hook that
+    // re-enters ensure() returns here instead of awaiting its own promise.
     if (this.sandbox) return;
+    // Concurrent callers (parallel tool calls, or a turn that started after
+    // an interrupted one abandoned its cold start) share one bring-up rather
+    // than each creating a sandbox and racing to persist its id.
+    if (!this.ensureInFlight) {
+      const pending = this.ensureSandbox();
+      this.ensureInFlight = pending;
+      void pending
+        .finally(() => { if (this.ensureInFlight === pending) this.ensureInFlight = null; })
+        .catch(() => undefined);
+    }
+    await this.ensureInFlight;
+    // shutdown()/invalidation can clear the handle while the bring-up is
+    // still running its post-create hooks; don't report success without one.
+    if (!this.sandbox) {
+      throw new Error('Sandbox was shut down while it was starting; retry the command.');
+    }
+  }
+
+  private async ensureSandbox(): Promise<void> {
 
     const { Daytona } = await import('@daytonaio/sdk');
     const apiKey = process.env['DAYTONA_API_KEY'];
@@ -193,6 +217,9 @@ class DaytonaExecBackend implements ExecBackend {
         ...((await this.context.passThroughEnvProvider?.()) ?? {}),
         ...(opts?.env ?? {}),
       };
+      // Daytona has no kill API, so the only safe interrupt point is before
+      // launch: env resolution above is async and an abort may have landed.
+      if (opts?.signal?.aborted) throw new Error('Command aborted');
       const response = await this.sandbox!.process.executeCommand(
         command,
         opts?.cwd ?? this.agentHome,

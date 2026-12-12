@@ -38,6 +38,9 @@ export interface ExecOpts {
   /** Extra env for this single exec (e.g. the calling session's id so
    *  sandbox CLIs can route async results back into the right session). */
   env?: Record<string, string>;
+  /** Abort for this single exec (turn interrupted). Backends that can kill
+   *  the remote process do so; the exec tool stops waiting regardless. */
+  signal?: AbortSignal;
 }
 
 export interface ExecBackend {

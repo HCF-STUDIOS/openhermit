@@ -196,7 +196,7 @@ export const TOOL_RESULT_MAX_CONTEXT_RATIO = 0.25;
  * LLM request. Matches the persistence threshold in
  * `tool-result-persistence.ts` — anything bigger has already been written
  * to disk under workspace/.openhermit/tool_results/<id>.json, so the
- * agent can pull the full text via `read_file` on demand. The previous
+ * agent can pull the full text via `tool_result_read` on demand. The previous
  * ratio-only formula let a 55K-char document fit comfortably under a
  * 64K-char per-call budget and sit in history forever; this cap keeps
  * the inline footprint bounded regardless of context window size.

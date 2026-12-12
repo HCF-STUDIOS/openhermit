@@ -42,6 +42,25 @@ OpenHermit builds toolsets per turn from available runtime capabilities and the 
 | `mcp_status` | Show MCP connection/tool status |
 | `mcp_enable` | Enable/connect an MCP server for this agent |
 | `mcp_disable` | Disable/disconnect an MCP server for this agent |
+| `memory_set_grants` | Set who can read a memory entry (owner) |
+| `fetch_full_history` | Page through this conversation's full stored history (beyond the compacted context) |
+| `tool_result_read` | Page through the full text of a large tool result that was offloaded from context (by `tool_call_id`, `offset`/`limit` in characters; scoped to tool results in the current session) |
+| `attachment_list` | List files the user uploaded (this session, or across the user's sessions) |
+| `attachment_fetch` | Read an uploaded file into context (text inline, image as an image block, otherwise metadata + sandbox path) |
+| `attachment_upload` | Promote a sandbox-generated file into the durable attachment store |
+| `attachment_send` | Deliver a stored attachment to the user through their channel |
+| `doc_read` | Extract an uploaded document (PDF, Office, ODF, RTF, EPUB, notebooks, images) as Markdown |
+| `policy_list` | List access policies for this agent |
+| `policy_set` | Set an access policy for a tool/resource (owner) |
+| `policy_delete` | Remove a custom policy, reverting to the built-in default (owner) |
+| `approval_list` | List approval requests (pending/approved/rejected/expired) |
+| `approval_review` | Approve or reject an approval request (owner) |
+| `skill_scan` | Re-index user skills after creating/editing/deleting one (owner) |
+| `run_code` | Experimental, only when `OPENHERMIT_CODE_MODE` is on: run a short program in the sandbox (owner). See [code-mode-design.md](code-mode-design.md) |
+
+Large tool results (over 8K characters) are offloaded: the model sees a head/tail preview plus a footer naming the `tool_call_id`, and reads the rest with `tool_result_read`. The full text lives in the gateway workspace and, when configured, a durable blob mirror — not in the sandbox, so sandbox file tools cannot read it.
+
+`exec` honors the turn's abort signal: an interrupted turn stops waiting immediately. The command itself is killed on e2b and tenki; on docker the `docker exec` client is killed (the in-container process may outlive it); daytona has no kill API, so the command runs to its own timeout.
 
 Introspection-only tools:
 

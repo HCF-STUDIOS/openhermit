@@ -44,7 +44,7 @@ export const createSandboxExecTool = (
   label: 'Exec',
   description: buildExecDescription(context),
   parameters: SandboxExecParams,
-  execute: async (_toolCallId, args: SandboxExecArgs) => {
+  execute: async (_toolCallId, args: SandboxExecArgs, signal?: AbortSignal) => {
     // Hard block: guests can never run exec, even when a policy row would
     // otherwise allow (or require approval for) the command. This is a
     // role-level denial that sits ABOVE the policy layer — exec grants are
@@ -89,7 +89,10 @@ export const createSandboxExecTool = (
       }
     }
 
-    await backend.ensure();
+    // Sandbox bring-up can take tens of seconds on a cold start; an interrupt
+    // must not wait on it.
+    throwIfAborted(signal, 'before the command started');
+    await raceAbort(backend.ensure(), signal);
     context.onExec?.();
     // Expose the calling session and agent to sandbox CLIs so tools running in
     // the sandbox can tie their work back to THIS chat session. Consumers map
@@ -98,10 +101,15 @@ export const createSandboxExecTool = (
       ...(context.sessionId ? { OPENHERMIT_SESSION_ID: context.sessionId } : {}),
       ...(context.agentId ? { OPENHERMIT_AGENT_ID: context.agentId } : {}),
     };
-    const result = await backend.exec(args.command, {
-      ...(cwd ? { cwd } : {}),
-      ...(Object.keys(sessionEnv).length > 0 ? { env: sessionEnv } : {}),
-    });
+    throwIfAborted(signal, 'before the command started');
+    const result = await raceAbort(
+      backend.exec(args.command, {
+        ...(cwd ? { cwd } : {}),
+        ...(Object.keys(sessionEnv).length > 0 ? { env: sessionEnv } : {}),
+        ...(signal ? { signal } : {}),
+      }),
+      signal,
+    );
 
     const details = {
       stdout: result.stdout,
@@ -119,6 +127,27 @@ export const createSandboxExecTool = (
     };
   },
 });
+
+const throwIfAborted = (signal: AbortSignal | undefined, when: string): void => {
+  if (signal?.aborted) throw new Error(`exec aborted: the turn was interrupted ${when}.`);
+};
+
+/**
+ * Resolve with `work`, or reject as soon as `signal` aborts. Backends kill the
+ * remote command where they can; this guarantees an interrupt never waits on
+ * a backend that cannot (e.g. a stalled transport).
+ */
+const raceAbort = <T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> => {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error('exec aborted: the turn was interrupted.'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      (error: unknown) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
+};
 
 function buildExecDescription(context: ToolContext): string {
   if (!context.execBackendManager) {

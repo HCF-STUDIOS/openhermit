@@ -49,7 +49,7 @@ test('rehydrateRecentToolResults expands a recent offloaded result from disk', a
   const text = textOf(out[0]!);
   assert.ok(text.length > 10_000, `expected a large preview, got ${text.length}`);
   assert.ok(text.length <= RECENT_TOOL_RESULT_PREVIEW_CHARS + 500, 'bounded by per-result budget');
-  assert.ok(text.includes('read_file'), 'keeps a pointer to the full text');
+  assert.ok(text.includes('tool_result_read'), 'keeps a pointer to the full text');
 });
 
 test('rehydrateRecentToolResults leaves results with no disk file untouched', async () => {
