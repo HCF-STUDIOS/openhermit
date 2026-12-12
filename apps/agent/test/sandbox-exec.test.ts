@@ -158,3 +158,19 @@ test('exec refuses to start when the signal is already aborted', async () => {
   await assert.rejects(() => tool.execute('tc-1', { command: 'echo hi' }, controller.signal), /exec aborted/);
   assert.equal(rec.lastCommand, undefined);
 });
+
+test('exec stops waiting on a stalled sandbox bring-up when the signal fires', async () => {
+  const rec: Recorder = { ensured: 0, lastCommand: undefined, lastOpts: undefined };
+  const backend = makeBackend(rec);
+  backend.ensure = () => new Promise<void>(() => {});
+  const ctx = { execBackendManager: new ExecBackendManager([backend]) } as unknown as ToolContext;
+  const tool = createSandboxExecTool(ctx);
+  const controller = new AbortController();
+
+  const pending = tool.execute('tc-1', { command: 'echo hi' }, controller.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+
+  await assert.rejects(pending, /exec aborted/);
+  assert.equal(rec.lastCommand, undefined);
+});

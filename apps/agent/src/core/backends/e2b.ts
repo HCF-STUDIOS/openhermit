@@ -244,6 +244,9 @@ class E2BExecBackend implements ExecBackend {
       const signal = opts?.signal;
       let result;
       if (signal) {
+        // Env resolution above is async: re-check so an interrupt that landed
+        // meanwhile never launches the command.
+        if (signal.aborted) throw new Error('Command aborted');
         // Run as a handle so an interrupted turn can SIGKILL the command
         // instead of leaving it running in the sandbox.
         const handle = await this.sandbox!.commands.run(command, { ...runOpts, background: true });

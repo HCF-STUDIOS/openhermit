@@ -89,7 +89,10 @@ export const createSandboxExecTool = (
       }
     }
 
-    await backend.ensure();
+    // Sandbox bring-up can take tens of seconds on a cold start; an interrupt
+    // must not wait on it.
+    throwIfAborted(signal, 'before the command started');
+    await raceAbort(backend.ensure(), signal);
     context.onExec?.();
     // Expose the calling session and agent to sandbox CLIs so tools running in
     // the sandbox can tie their work back to THIS chat session. Consumers map
@@ -98,9 +101,7 @@ export const createSandboxExecTool = (
       ...(context.sessionId ? { OPENHERMIT_SESSION_ID: context.sessionId } : {}),
       ...(context.agentId ? { OPENHERMIT_AGENT_ID: context.agentId } : {}),
     };
-    if (signal?.aborted) {
-      throw new Error('exec aborted: the turn was interrupted before the command started.');
-    }
+    throwIfAborted(signal, 'before the command started');
     const result = await raceAbort(
       backend.exec(args.command, {
         ...(cwd ? { cwd } : {}),
@@ -126,6 +127,10 @@ export const createSandboxExecTool = (
     };
   },
 });
+
+const throwIfAborted = (signal: AbortSignal | undefined, when: string): void => {
+  if (signal?.aborted) throw new Error(`exec aborted: the turn was interrupted ${when}.`);
+};
 
 /**
  * Resolve with `work`, or reject as soon as `signal` aborts. Backends kill the

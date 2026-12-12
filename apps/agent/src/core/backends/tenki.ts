@@ -227,6 +227,7 @@ export class TenkiExecBackend implements ExecBackend {
         ...((await this.context.passThroughEnvProvider?.()) ?? {}),
         ...(opts?.env ?? {}),
       };
+      if (opts?.signal?.aborted) throw new Error('Command aborted');
       const controller = new AbortController();
       const onAbort = () => controller.abort(new Error('Command aborted'));
       if (opts?.signal?.aborted) onAbort();
@@ -274,8 +275,9 @@ export class TenkiExecBackend implements ExecBackend {
       };
     } catch (error: unknown) {
       // Transport-level failure (session evicted, network). Drop the cached
-      // handle so the next call re-`ensure()`s (reconnect or recreate).
-      this.session = null;
+      // handle so the next call re-`ensure()`s (reconnect or recreate). A
+      // caller abort is not a transport failure: the session stays healthy.
+      if (!opts?.signal?.aborted) this.session = null;
       return {
         stdout: '',
         stderr: error instanceof Error ? error.message : String(error),
