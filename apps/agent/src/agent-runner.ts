@@ -1128,7 +1128,6 @@ export class AgentRunner implements SessionRuntime {
     }
 
     const approvalGate = new ApprovalGate();
-    const approvedCache = new Set<string>();
     const isOwnerInteractive = effectiveSpec.source.interactive && resolvedUserRole === 'owner';
     const approvalCallback = isOwnerInteractive
       ? this.makeApprovalCallback(effectiveSpec.sessionId, approvalGate)
@@ -1147,7 +1146,6 @@ export class AgentRunner implements SessionRuntime {
 
         return this.makeToolCallCallback(session)(...args);
       },
-      approvedCache,
       langfuseTurnContext,
       resolvedUserRole,
       resolvedUserId,
@@ -1764,7 +1762,6 @@ export class AgentRunner implements SessionRuntime {
       config,
       approvalCallback,
       this.makeToolCallCallback(session),
-      undefined,
       session.langfuseTurnContext,
       session.resolvedUserRole,
       session.resolvedUserId,
@@ -2982,7 +2979,6 @@ export class AgentRunner implements SessionRuntime {
     config: AgentConfig,
     approvalCallback?: ApprovalCallback,
     onToolCall?: ToolCallCallback,
-    approvedCache?: Set<string>,
     langfuseTurnContext?: LangfuseTurnContext,
     userRole?: UserRole,
     userId?: string,
@@ -2997,7 +2993,6 @@ export class AgentRunner implements SessionRuntime {
       contextSessionId: spec.sessionId,
       ...(spec.source.interactive && approvalCallback ? { approvalCallback } : {}),
       ...(onToolCall ? { onToolCall } : {}),
-      ...(approvedCache ? { approvedCache } : {}),
       ...(langfuseTurnContext ? { langfuseTurnContext } : {}),
       ...(userRole ? { userRole } : {}),
       ...(userId ? { userId } : {}),
@@ -3016,7 +3011,6 @@ export class AgentRunner implements SessionRuntime {
     agentSessionId: string;
     contextSessionId: string;
     approvalCallback?: ApprovalCallback;
-    approvedCache?: Set<string>;
     onToolCall?: ToolCallCallback;
     extraSystemPrompt?: string;
     /**
@@ -3116,7 +3110,6 @@ export class AgentRunner implements SessionRuntime {
             }
           : {}),
         ...(input.approvalCallback ? { approvalCallback: input.approvalCallback } : {}),
-        ...(input.approvedCache ? { approvedCache: input.approvedCache } : {}),
         ...(input.onToolCall ? { onToolCall: input.onToolCall } : {}),
         ...(input.sourceKind ? { sourceKind: input.sourceKind } : {}),
         ...(() => {
@@ -3144,7 +3137,7 @@ export class AgentRunner implements SessionRuntime {
       const wrapToolset = (ts: Toolset): Toolset => ({
         ...ts,
         tools: ts.tools.map((tool) =>
-          withApproval(tool, this.options.security, input.approvalCallback, input.onToolCall, input.approvedCache, toolHookCtx),
+          withApproval(tool, input.approvalCallback, input.onToolCall, toolHookCtx),
         ),
       });
 

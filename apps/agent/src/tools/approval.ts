@@ -1,6 +1,5 @@
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 
-import { AgentSecurity } from '../core/index.js';
 import type { AgentEventBus } from '../events.js';
 import {
   ApprovalRequiredError,
@@ -101,10 +100,8 @@ const callWithHooks = async (
 
 export const withApproval = (
   tool: AgentTool<any>,
-  _security: AgentSecurity,
   approvalCallback: ApprovalCallback | undefined,
   onToolCall?: ToolCallCallback,
-  _approvedCache?: Set<string>,
   hookCtx?: ToolHookContext,
 ): AgentTool<any> => {
   const wrapApprovalRequired = (fn: AgentTool<any>['execute']): AgentTool<any>['execute'] =>

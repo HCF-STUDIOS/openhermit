@@ -45,7 +45,7 @@ export const createBuiltInTools = (context: ToolContext): AgentTool<any>[] =>
 export const createBuiltInToolsets = (
   context: ToolContext,
 ): Toolset[] => {
-  const { security, approvalCallback, approvedCache, onToolCall } = context;
+  const { approvalCallback, onToolCall } = context;
 
   const toolsets: Toolset[] = [];
 
@@ -104,14 +104,7 @@ export const createBuiltInToolsets = (
   return toolsets.map((ts) => ({
     ...ts,
     tools: ts.tools.map((tool) =>
-      withApproval(
-        tool,
-        security,
-        approvalCallback,
-        onToolCall,
-        approvedCache,
-        hookCtx,
-      ),
+      withApproval(tool, approvalCallback, onToolCall, hookCtx),
     ),
   }));
 };

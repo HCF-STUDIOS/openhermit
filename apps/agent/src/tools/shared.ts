@@ -84,7 +84,6 @@ export interface ToolContext {
   channelOutbound?: Map<string, ChannelOutbound>;
   onExec?: () => void;
   approvalCallback?: ApprovalCallback;
-  approvedCache?: Set<string>;
   onToolCall?: ToolCallCallback;
   /** Optional plugin/hook bus — when supplied, every tool call goes
    * through tool.before@v1 (vetoable) and tool.after@v1 (listener). */
