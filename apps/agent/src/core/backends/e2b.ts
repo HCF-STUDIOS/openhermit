@@ -140,8 +140,27 @@ class E2BExecBackend implements ExecBackend {
     }
   }
 
+  /** Single in-flight bring-up, shared by concurrent callers. */
+  private ensureInFlight: Promise<void> | null = null;
+
   async ensure(): Promise<void> {
+    // `this.sandbox` is set before the post-ensure hooks run, so a hook that
+    // re-enters ensure() returns here instead of awaiting its own promise.
     if (this.sandbox) return;
+    // Concurrent callers (parallel tool calls, or a turn that started after
+    // an interrupted one abandoned its cold start) share one bring-up rather
+    // than each creating a sandbox and racing to persist its id.
+    if (this.ensureInFlight) return this.ensureInFlight;
+    const pending = this.ensureSandbox();
+    this.ensureInFlight = pending;
+    try {
+      await pending;
+    } finally {
+      if (this.ensureInFlight === pending) this.ensureInFlight = null;
+    }
+  }
+
+  private async ensureSandbox(): Promise<void> {
 
     const { Sandbox, SandboxNotFoundError } = await import('e2b');
     const apiKey = process.env['E2B_API_KEY'];
