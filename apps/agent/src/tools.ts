@@ -13,6 +13,7 @@ import { createInstructionToolset } from './tools/instruction.js';
 import { createWebToolset } from './tools/web.js';
 import { createSessionToolset } from './tools/session.js';
 import { createHistoryToolset } from './tools/history.js';
+import { createToolResultToolset } from './tools/tool-result.js';
 import { createIdentityToolset, createUserToolset } from './tools/user.js';
 import { createExecToolset } from './tools/sandbox-exec.js';
 import { createRunCodeToolset } from './tools/run-code.js';
@@ -75,6 +76,9 @@ export const createBuiltInToolsets = (
   }
   if (context.messageStore && context.storeScope && context.sessionId) {
     toolsets.push(createHistoryToolset(context));
+  }
+  if (context.readToolResult) {
+    toolsets.push(createToolResultToolset(context));
   }
   if (context.scheduleStore) {
     toolsets.push(createScheduleToolset(context));

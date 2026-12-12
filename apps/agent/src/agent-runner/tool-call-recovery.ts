@@ -52,6 +52,7 @@ const READ_ONLY_TOOLS = new Set<string>([
   'attachment_list',
   'doc_read',
   'fetch_full_history',
+  'tool_result_read',
   'file_list',
   'file_read',
   'file_stat',

@@ -92,6 +92,10 @@ export interface ToolContext {
   /** When set, called after an async ApprovalRequest is created to notify
    *  the owner via their configured notification channel. */
   notifyOwnerApproval?: (requestId: string, shortId: number, resourceType: string, resourceKey: string, requesterId: string, requesterSessionId: string, args?: unknown) => Promise<void>;
+  /** Return the full text of a large tool result that was offloaded from
+   *  THIS session's transcript, or null when the id is unknown here. The
+   *  runner enforces the session scoping; tools must not bypass it. */
+  readToolResult?: (toolCallId: string) => Promise<string | null>;
   /** Publish an SSE event to the session's event stream. */
   publishEvent?: (event: Record<string, unknown>) => void;
   /** Origin of the current turn (e.g. 'schedule', 'channel', 'cli'). The

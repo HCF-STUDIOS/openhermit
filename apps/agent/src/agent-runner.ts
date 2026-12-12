@@ -122,7 +122,7 @@ import {
   getContextCompactionMaxTokens,
   truncateToolResults,
 } from './agent-runner/context-compaction.js';
-import { buildToolResultPreview, persistToolResult, rehydrateRecentToolResults } from './agent-runner/tool-result-persistence.js';
+import { buildToolResultPreview, loadToolResult, persistToolResult, rehydrateRecentToolResults } from './agent-runner/tool-result-persistence.js';
 import { createWebProvider, type WebProvider } from './web/index.js';
 import { ResearchOrchestrator } from './research/index.js';
 import type { ResearchPhaseCallInput } from './research/model-phase.js';
@@ -813,6 +813,24 @@ export class AgentRunner implements SessionRuntime {
    * cache entry: a future sandbox rebuild may invalidate it, in which
    * case tools re-materialize on demand.
    */
+  /**
+   * Backs `tool_result_read`. Only results that are part of THIS session's
+   * live transcript are readable: tool-call ids are per-agent blob keys, so
+   * without this check one session (e.g. a guest's) could read another
+   * session's offloaded output by id.
+   */
+  async readSessionToolResult(sessionId: string, toolCallId: string): Promise<string | null> {
+    const messages = this.sessions.get(sessionId)?.agent.state.messages ?? [];
+    const inSession = messages.some(
+      (m) => m.role === 'toolResult' && (m as { toolCallId?: string }).toolCallId === toolCallId,
+    );
+    if (!inSession) return null;
+    return loadToolResult(this.options.workspace, toolCallId, {
+      ...(this.options.toolResultStore ? { store: this.options.toolResultStore } : {}),
+      agentId: this.scope.agentId,
+    });
+  }
+
   async materializeAttachmentToSandbox(input: {
     sessionId: string;
     attachmentId: string;
@@ -3084,6 +3102,8 @@ export class AgentRunner implements SessionRuntime {
         ...(this.options.attachmentStore ? { attachmentStore: this.options.attachmentStore } : {}),
         ...(this.options.attachmentStorage ? { attachmentStorage: this.options.attachmentStorage } : {}),
         materializeAttachment: (mat) => this.materializeAttachmentToSandbox(mat),
+        readToolResult: (toolCallId: string) =>
+          this.readSessionToolResult(input.contextSessionId, toolCallId),
         ...((this.options.attachmentStore && this.options.attachmentStorage)
           ? {
               uploadSandboxAttachment: (req: { path: string; name?: string }) =>
@@ -3846,7 +3866,7 @@ export class AgentRunner implements SessionRuntime {
     // Rehydrate the most recent tool results from disk to a larger inline
     // preview: the just-produced outputs are what the model is actively
     // reasoning about, so keep them near-verbatim (older results stay at the
-    // small production preview, full text always fetchable via read_file).
+    // small production preview, full text always fetchable via tool_result_read).
     // `protectedIndices` exempts the expanded results from the truncation cap
     // below so the larger preview survives.
     const { messages: rehydratedMessages, protectedIndices } =
