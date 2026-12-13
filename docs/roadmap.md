@@ -6,6 +6,10 @@ already-shipped features; this document tracks what is still missing for
 OpenHermit to be a credible platform for running fleets of agents in
 production.
 
+The agent-runtime (harness) track — queue modes, model fallback, subagents,
+hooks, ACP, and the rest of the gap against mainstream agent harnesses — is
+planned separately in [harness-roadmap.md](harness-roadmap.md).
+
 ## Guiding principle
 
 Every agent is a service. The gateway is the control plane. An operator with
