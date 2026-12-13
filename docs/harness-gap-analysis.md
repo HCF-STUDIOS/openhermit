@@ -1,7 +1,7 @@
 # OpenHermit harness 与主流 agent harness 的对比与补齐路线
 
 > 快照日期 2026-12-12。对比对象：Claude Code v2.1.346、Codex CLI 0.177.3、pi v1.10.0、opencode v2.5.1、dsh 0.3.0-alpha.1、Hermes Agent v1.0.2、OpenClaw v2026.12.10。
-> OpenHermit 的基线是 `feat/context-overflow-recovery` 分支（HEAD `f2b32701`，已含 #322、#323、#325），状态以代码核对为准，不以文档为准。
+> OpenHermit 的基线是 `main`（`8acd5524`，已含 #322–#325 和修复 D1–D7 的 #344），状态以代码核对为准，不以文档为准。
 > 符号：● 完整　◐ 部分、实验性或需开关　○ 缺失
 
 ---
@@ -22,7 +22,7 @@
 
    其中**运行中 steer 和排队是 pi-agent-core 已经提供、我们没有接上的能力**（`steer()` / `followUp()` 在代码里搜不到调用）。
 3. **不要和 Claude Code / Codex 拼编码 IDE 体验**（LSP、notebook、IDE 插件）。OpenHermit 的 agent 是运营、对话型的长期服务，要补的是这类 agent 用得上的 harness 能力：异步审批、goal、委派、排队模式、fallback、缓存成本。编码能力可以通过**在 sandbox 里托管** Claude Code、Codex、pi 来获得（ACP 或 app-server），dsh 的 `subagent_oar` 和 OpenClaw 的 ACP agents 已经是这么做的。
-4. **先拆再加。** `agent-runner.ts` 有 4,787 行。如果每个新能力都继续往里加，就会重复前几轮"MiniMax 修补打地鼠"的局面。dsh 和 pi 的做法是让自己的功能也走 hook 或 extension 这个缝。我们的 `@v1` hook bus 已经存在，但没有任何生产代码订阅它，适合用来做这个落点。
+4. **先拆再加。** `agent-runner.ts` 有 4,807 行。如果每个新能力都继续往里加，就会重复前几轮"MiniMax 修补打地鼠"的局面。dsh 和 pi 的做法是让自己的功能也走 hook 或 extension 这个缝。我们的 `@v1` hook bus 已经存在，但没有任何生产代码订阅它，适合用来做这个落点。
 
 ---
 
@@ -32,12 +32,12 @@
 |---|---|---|---|---|---|---|---|---|
 | 运行中 steer / 排队 | ○（消息排在上一轮之后；pi 的 steer/followUp 没接） | ● | ●（`turn/steer`、`codex queue`） | ● | ● | ●（inbox） | ◐（新消息会打断当前轮） | ●（steer / followup / collect / interrupt 四种模式） |
 | 并行工具调用 | ●（沿用 pi 默认） | ● | ● | ● | ● | ● | ● | ◐ |
-| 中断时取消正在跑的工具 | ◐（**exec 忽略 AbortSignal**） | ● | ● | ● | ● | ● | ● | ● |
+| 中断时取消正在跑的工具 | ◐（exec 响应 AbortSignal，e2b、tenki 会杀掉命令；docker 只杀本地 CLI 进程，容器内命令继续跑；daytona 无法 kill） | ● | ● | ● | ● | ● | ● | ● |
 | 模型 fallback / 凭证轮换 | ○ | ●（`--fallback-model`） | ◐ | ◐ | ◐ | ◐ | ●（fallback 链和凭证池） | ●（auth profile，按会话固定，402 时禁用 10 分钟） |
 | 压缩 | ●（自动，保留 32K 原文，不拆开工具调用对） | ●（含手动、局部压缩、空闲时压缩） | ●（含轮末和后台压缩） | ●（cut point 安全） | ● | ●（append-only shadow） | ●（确定性兜底和退避） | ●（标识符原样保留，降级时打标记） |
 | 上下文溢出恢复 | ●（本分支） | ● | ● | ● | ● | ● | ● | ● |
 | 提示缓存工程 | ◐（前缀已稳定，但没有显式 cache control、没有缓存预热，工具集每轮重建） | ●（分层排序、`/usage` 指出未命中的原因） | ◐ | ●（按成本决定的 cache warming） | ●（warming） | ◐ | ●（TTL 自适应、保活、记忆冻结） | ●（空闲时趁缓存还热做压缩） |
-| 大输出卸载到文件 | ◐（**footer 写的是 `read_file`，实际工具叫 `file_read`；非 docker 后端上大概率读不到这个文件**） | ● | ● | ● | ● | ●（spill） | ● | ● |
+| 大输出卸载到文件 | ●（存进 ToolResultStore，模型用 `tool_result_read` 分段读取，不依赖 sandbox 文件系统） | ● | ● | ● | ● | ●（spill） | ● | ● |
 | 文件编辑 | ◐（只有单处 str_replace） | ●（str_replace，读后才能写） | ●（apply_patch） | ● | ●（patch 和 edit） | ●（多种方式） | ●（写入后跑 LSP 诊断） | ●（edit 和 apply_patch） |
 | grep / glob 工具 | ○（靠 exec） | ● | ◐ | ● | ● | ● | ● | ◐ |
 | 后台任务 / PTY | ○（`nohup &` 加轮询日志） | ●（后台任务、Monitor） | ●（unified_exec PTY） | ◐ | ● | ●（job_* 工具、PTY） | ● | ●（process 工具） |
@@ -50,7 +50,7 @@
 | 审批 | ●（同步 120 秒或异步收件箱），◐（批准后不会自动重跑） | ● | ● | ○ | ● | ● | ● | ● |
 | 自动审查分类器 | ○ | ●（auto mode） | ●（Guardian 默认开启） | ○ | ○ | ◐ | ●（smart） | ○ |
 | Sandbox | ●（docker / e2b / daytona / tenki），◐（没有出网策略） | ◐（OS 级） | ●（OS 级 + 网络代理） | ◐ | ◐ | ● | ●（6 种后端，代理注入凭证） | ●（三层模型 + cloud workers） |
-| Hooks | ◐（定义了 15 个事件，**没有订阅者**，`model.before/after` 从不触发） | ●（35 个事件，5 种 handler） | ●（约 16 个） | ●（约 40 个） | ● | ●（兼容 CC hooks） | ●（约 60 个） | ● |
+| Hooks | ◐（定义了 15 个事件，`model.before/after` 已接上，但**生产代码里没有订阅者**，也没有可配置的 handler） | ●（35 个事件，5 种 handler） | ●（约 16 个） | ●（约 40 个） | ● | ●（兼容 CC hooks） | ●（约 60 个） | ● |
 | 插件 | ○ | ●（含 marketplace） | ●（签名） | ●（packages） | ● | ●（热重载） | ● | ●（ClawHub） |
 | Skills | ●（渐进式加载，agent 可自写） | ● | ● | ● | ● | ● | ●（自学习 + Curator） | ●（按条件启用 + 扫描） |
 | MCP 客户端 | ◐（只支持 HTTP，没有 OAuth，只用 tools） | ●（stdio、OAuth、elicitation、resources） | ● | ● | ● | ● | ● | ● |
@@ -65,9 +65,11 @@
 
 ---
 
-## 2. 现在就该修的缺陷（成本低，已核对代码）
+## 2. 小缺陷 D1–D7（已修复）
 
-以下 D1–D7 已在 #344 修复，只有 D5 中"审批通过后自动重跑"那一半留给 [harness-roadmap.md](harness-roadmap.md) 的 H2.2。
+以下 D1–D7 是分析时（#344 之前）核对出的缺陷，已全部在 #344 修复，第 1 节的矩阵是修复后的状态。仍未解决的部分：
+- D3：docker 和 daytona 上中断时不能杀掉 sandbox 里正在跑的命令，归入 [harness-roadmap.md](harness-roadmap.md) 的 H2.6；
+- D5：审批通过后自动重跑，归入 H2.2。
 
 | # | 问题 | 位置 | 修法 |
 |---|---|---|---|

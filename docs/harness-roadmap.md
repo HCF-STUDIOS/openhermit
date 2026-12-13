@@ -2,11 +2,11 @@
 
 [harness-gap-analysis.md](harness-gap-analysis.md) 记录的是"差在哪"，本文档记录"怎么补"：每个方向的设计要点、多租户约束、依赖关系和 PR 拆分。平台层面的路线（fleet 运维、可观测性、声明式部署）见 [roadmap.md](roadmap.md)，两条线互不重复。
 
-小缺陷 D1–D7 已在 #344 修复（`tool_result_read`、exec 响应中断、`model.before/after` 触发、`introspection.model` 生效、文档对齐）。D5 中"审批通过后自动重跑"这一半属于下文 H2.2。
+本文以 `main`（`8acd5524`）为基线。小缺陷 D1–D7 已在 #344 修复并合入 main（`tool_result_read`、exec 响应中断、`model.before/after` 触发、`introspection.model` 生效、文档对齐）。遗留部分：D3 中 docker、daytona 无法杀掉 sandbox 内命令，属于下文 H2.6；D5 中"审批通过后自动重跑"属于 H2.2。
 
 ## 总原则
 
-1. **先拆缝，再加功能。** `agent-runner.ts` 已经有约 4,800 行。下面每个功能都挂在明确的缝上（TurnState、ContextPipeline、ToolRegistry、LlmSeam、事件总线），不往 runner 主体里堆。
+1. **先拆缝，再加功能。** `agent-runner.ts` 已经有约 4,800 行（main 上 4,807 行）。下面每个功能都挂在明确的缝上（TurnState、ContextPipeline、ToolRegistry、LlmSeam、事件总线），不往 runner 主体里堆。
 2. **多租户是默认前提。** 每个新能力都要回答四个问题：
    - 谁的身份在执行？
    - 能不能超出调用者的 policy 上限？
@@ -24,15 +24,19 @@ H0 拆缝 ─┬─> H1.1 队列模式 ─────────────�
          ├─> H1.3 提示缓存 ──> H2.3 tool search / code-mode
          └─> H2.5 hooks 落地 ─┬─> H2.2 审批闭环 + 审查器
                               ├─> H2.4 goal（每轮判定挂在 turn.end）
+                              ├─> H3.1 记忆重构（需要 compaction.before）
                               └─> H2.1 subagent ──> H3.3 托管外部 harness（ACP client）
                                                   └─> H3.4 ACP server / OpenAI 兼容 API
 H2.6 exec 后台任务 ──> H2.4 goal 的长任务推进
-H3.1 记忆重构、H3.2 fork/rewind、H3.5 eval 可以独立并行
+H3.6 出口代理 ──> H3.3（凭证在代理处注入）
+H3.2 fork/rewind、H3.5 eval 可以独立并行
 ```
 
 ---
 
-## H0：拆分 runner（与 H1 并行，2 周）
+## H0：拆分 runner（与 H1 交错进行，第 1–6 周）
+
+H0-a、H0-b 先做（第 1–2 周），H0-c、H0-d 分别穿插在第 3–4 周和第 5–6 周，与 H1 并行，见文末排期。
 
 目标是让后面每个功能都能落在单独的模块里、单独测试。这一阶段不改变行为。
 
@@ -97,7 +101,7 @@ H3.1 记忆重构、H3.2 fork/rewind、H3.5 eval 可以独立并行
 
 **设计。**
 - 前缀顺序固定为：系统指令 → 工具 schema（由 H0-c 稳定排序） → skills 索引 → 冻结的会话记忆快照 → 对话。
-- 每轮的时间戳从系统提示里移出，放进最后一条用户消息。这一点在 11-22 的审计里已经指出：现在每轮都会打破缓存。
+- 每轮时间戳已经移出系统提示（11-22 审计指出的问题，已修）：精确时间附在最后一条用户消息上（`agent-runner/turn-context.ts`），系统提示里只保留按天变化的日期。新加进系统提示的内容也要遵守这条规则。
 - working memory 和记忆召回结果放在缓存断点之后，或者按会话冻结（Hermes 的做法），只在压缩时刷新。
 - MCP 工具默认延迟加载（H2.3），新连上一个 MCP server 不会让整个前缀失效。
 - 对支持的 provider 显式设置 cache control 和 TTL。
@@ -278,12 +282,12 @@ delegate({
 
 | 周 | 主线 | 并行 |
 |---|---|---|
-| 1–2 | H0-a、H0-b | H1.3 时间戳移出系统提示（快速见效） |
+| 1–2 | H0-a、H0-b | H1.3 工具 schema 稳定排序与缓存命中诊断（快速见效） |
 | 3–4 | H1.1 队列模式 | H0-c、H1.2-a/b |
 | 5–6 | H1.2-c/d、H1.3 其余部分、H1.4 | H0-d |
 | 7–10 | H2.5 hooks → H2.1 subagent | H2.6 exec 后台任务 |
 | 11–14 | H2.2 审批闭环、H2.4 goal | H2.3 tool search / code-mode、H2.7 |
-| 15+ | H3.3 → H3.4 | H3.5 eval 尽早开始（越早越好，可与 H1 并行） |
+| 15+ | H3.6 出口代理 → H3.3 → H3.4 | H3.1 记忆重构（H2.5 之后）、H3.2；H3.5 eval 尽早开始（越早越好，可与 H1 并行） |
 
 H3.5 的事故回放建议尽早启动：H0 的拆分需要它作为安全网。
 
