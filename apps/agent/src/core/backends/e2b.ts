@@ -140,8 +140,32 @@ class E2BExecBackend implements ExecBackend {
     }
   }
 
+  /** Single in-flight bring-up, shared by concurrent callers. */
+  private ensureInFlight: Promise<void> | null = null;
+
   async ensure(): Promise<void> {
+    // `this.sandbox` is set before the post-ensure hooks run, so a hook that
+    // re-enters ensure() returns here instead of awaiting its own promise.
     if (this.sandbox) return;
+    // Concurrent callers (parallel tool calls, or a turn that started after
+    // an interrupted one abandoned its cold start) share one bring-up rather
+    // than each creating a sandbox and racing to persist its id.
+    if (!this.ensureInFlight) {
+      const pending = this.ensureSandbox();
+      this.ensureInFlight = pending;
+      void pending
+        .finally(() => { if (this.ensureInFlight === pending) this.ensureInFlight = null; })
+        .catch(() => undefined);
+    }
+    await this.ensureInFlight;
+    // shutdown()/invalidation can clear the handle while the bring-up is
+    // still running its post-create hooks; don't report success without one.
+    if (!this.sandbox) {
+      throw new Error('Sandbox was shut down while it was starting; retry the command.');
+    }
+  }
+
+  private async ensureSandbox(): Promise<void> {
 
     const { Sandbox, SandboxNotFoundError } = await import('e2b');
     const apiKey = process.env['E2B_API_KEY'];
@@ -236,11 +260,31 @@ class E2BExecBackend implements ExecBackend {
         ...((await this.context.passThroughEnvProvider?.()) ?? {}),
         ...(opts?.env ?? {}),
       };
-      const result = await this.sandbox!.commands.run(command, {
+      const runOpts = {
         cwd: opts?.cwd ?? this.agentHome,
         timeoutMs: this.timeoutMs,
         ...(Object.keys(passEnv).length > 0 ? { envs: passEnv } : {}),
-      });
+      };
+      const signal = opts?.signal;
+      let result;
+      if (signal) {
+        // Env resolution above is async: re-check so an interrupt that landed
+        // meanwhile never launches the command.
+        if (signal.aborted) throw new Error('Command aborted');
+        // Run as a handle so an interrupted turn can SIGKILL the command
+        // instead of leaving it running in the sandbox.
+        const handle = await this.sandbox!.commands.run(command, { ...runOpts, background: true });
+        const onAbort = () => { void handle.kill().catch(() => {}); };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          result = await handle.wait();
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+        }
+      } else {
+        result = await this.sandbox!.commands.run(command, runOpts);
+      }
       return {
         stdout: result.stdout,
         stderr: result.stderr,

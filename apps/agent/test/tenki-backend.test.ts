@@ -316,3 +316,29 @@ test('Tenki stat maps only SDK file-not-found errors to null', async () => {
   assert.equal(await backend.stat('/home/tenki/missing'), null);
   assert.equal(invalidated, false);
 });
+
+test('Tenki exec keeps the session when the caller aborts', async () => {
+  let creates = 0;
+  let calls = 0;
+  const session = {
+    id: 'session-1', state: 'RUNNING', closeIfOpen: async () => undefined,
+    run: (_cmd: string[], opts: { signal: AbortSignal }) => {
+      calls += 1;
+      if (calls > 1) return processHandle(Promise.resolve({ exitCode: 0, stdout: bytes(''), stderr: bytes('') }));
+      return processHandle(new Promise((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => reject(new Error('Command aborted')), { once: true });
+      }));
+    },
+  };
+  const backend = new TenkiExecBackend(
+    { type: 'tenki', timeout_ms: 60_000 }, context as never,
+    { createAndWait: async () => { creates += 1; return session; } } as never,
+  );
+  const controller = new AbortController();
+  const pending = backend.exec('sleep 999', { signal: controller.signal });
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  assert.equal((await pending).exitCode, 1);
+  await backend.exec('true');
+  assert.equal(creates, 1);
+});

@@ -62,10 +62,7 @@ const withMockFetch = async (mockFetch: FetchImpl, fn: () => Promise<void>): Pro
   }
 };
 
-test('withApproval forwards signal and onUpdate to the wrapped tool', async (t) => {
-  const { security } = await createSecurityFixture(t);
-  await security.load();
-
+test('withApproval forwards signal and onUpdate to the wrapped tool', async () => {
   const Params = Type.Object({
     value: Type.String(),
   });
@@ -100,7 +97,6 @@ test('withApproval forwards signal and onUpdate to the wrapped tool', async (t) 
   // before the wrapped tool runs.
   const wrapped = withApproval(
     tool,
-    security,
     async (_toolName, _toolCallId, args) => {
       approvalArgs = args;
       return 'approved';

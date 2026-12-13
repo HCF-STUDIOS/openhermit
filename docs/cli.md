@@ -202,9 +202,10 @@ hermit config secrets list --agent main
 
 ### `hermit config security`
 
-Read / write the agent's security policy: autonomy, approvals,
-`access` level (`public` | `protected` | `private`), `access_token`,
-channel tokens. See [User Model — Access Levels](user-model.md#access-levels).
+Read / write the agent's security policy: `access` level
+(`public` | `protected` | `private`), `access_token`, and channel tokens.
+Per-tool approval rules are policy rows (`effect: 'require_approval'`), not
+part of this document. See [User Model — Access Levels](user-model.md#access-levels).
 
 | Subcommand | Description |
 |------------|-------------|

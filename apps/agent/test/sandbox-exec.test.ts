@@ -126,3 +126,51 @@ test('exec authorizes and runs the same normalized cwd', async () => {
   await tool.execute('tc-1', { command: 'ls', cwd: 'work/./sub/../proj' });
   assert.equal(rec.lastOpts?.cwd, '/home/agent/work/proj');
 });
+
+test('exec forwards the abort signal to the backend and stops waiting when it fires', async () => {
+  let seenSignal: AbortSignal | undefined;
+  const rec: Recorder = { ensured: 0, lastCommand: undefined, lastOpts: undefined };
+  const backend = makeBackend(rec);
+  // A backend that never finishes on its own (e.g. a stalled transport).
+  backend.exec = (_command, opts) => {
+    seenSignal = opts?.signal;
+    return new Promise<ExecResult>(() => {});
+  };
+  const ctx = { execBackendManager: new ExecBackendManager([backend]) } as unknown as ToolContext;
+  const tool = createSandboxExecTool(ctx);
+  const controller = new AbortController();
+
+  const pending = tool.execute('tc-1', { command: 'sleep 999' }, controller.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+
+  await assert.rejects(pending, /exec aborted/);
+  assert.equal(seenSignal, controller.signal);
+});
+
+test('exec refuses to start when the signal is already aborted', async () => {
+  const rec: Recorder = { ensured: 0, lastCommand: undefined, lastOpts: undefined };
+  const ctx = makeContext(rec, {});
+  const tool = createSandboxExecTool(ctx);
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(() => tool.execute('tc-1', { command: 'echo hi' }, controller.signal), /exec aborted/);
+  assert.equal(rec.lastCommand, undefined);
+});
+
+test('exec stops waiting on a stalled sandbox bring-up when the signal fires', async () => {
+  const rec: Recorder = { ensured: 0, lastCommand: undefined, lastOpts: undefined };
+  const backend = makeBackend(rec);
+  backend.ensure = () => new Promise<void>(() => {});
+  const ctx = { execBackendManager: new ExecBackendManager([backend]) } as unknown as ToolContext;
+  const tool = createSandboxExecTool(ctx);
+  const controller = new AbortController();
+
+  const pending = tool.execute('tc-1', { command: 'echo hi' }, controller.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+
+  await assert.rejects(pending, /exec aborted/);
+  assert.equal(rec.lastCommand, undefined);
+});

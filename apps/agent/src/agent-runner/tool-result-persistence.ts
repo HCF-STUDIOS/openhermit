@@ -14,7 +14,7 @@ const PERSIST_THRESHOLD_CHARS = 8_000;
  * reasoning about, so we give them a much larger inline view than the ~4.5K
  * production preview — closer to opencode/pi, which keep recent tool output
  * verbatim — while still bounding the footprint (the full text stays on disk
- * and is fetchable via `read_file`).
+ * and is fetchable via `tool_result_read`).
  */
 export const RECENT_TOOL_RESULT_PREVIEW_CHARS = 20_000;
 
@@ -72,6 +72,17 @@ const findNewlineAfter = (text: string, pos: number): number => {
   return idx !== -1 && idx <= ceiling ? idx : pos;
 };
 
+/**
+ * The notice appended to a truncated tool result. Names the dedicated
+ * `tool_result_read` tool and the call id rather than a workspace path: the
+ * offloaded file lives in the gateway-side workspace, which is not visible to
+ * the sandbox-scoped file tools on most backends.
+ */
+export const truncationNotice = (toolCallId: string, totalChars: number, shownChars?: number): string =>
+  shownChars === undefined
+    ? `[Output truncated — full text is ${totalChars.toLocaleString()} chars. Call tool_result_read with tool_call_id="${toolCallId}" to page through it.]`
+    : `[Recent tool result — showing ~${shownChars.toLocaleString()} of ${totalChars.toLocaleString()} chars. Call tool_result_read with tool_call_id="${toolCallId}" to page through the full text.]`;
+
 // ── File persistence ───────────────────────────────────────────────────
 
 /** Build the workspace-relative path for a persisted tool result. */
@@ -93,7 +104,7 @@ export const buildToolResultPreview = (
 
   const filePath = toolResultPath(toolCallId);
   const preview = createHeadTailPreview(fullText);
-  const footer = `\n\n[Output truncated — full text (${fullText.length.toLocaleString()} chars) saved to workspace/${filePath}. Use read_file to view the complete content if needed.]`;
+  const footer = `\n\n${truncationNotice(toolCallId, fullText.length)}`;
 
   return { preview: preview + footer, filePath };
 };
@@ -120,6 +131,31 @@ export const persistToolResult = async (
     } catch {
       // Best-effort durable mirror; the local copy is authoritative this session.
     }
+  }
+};
+
+/**
+ * Load the full text of an offloaded tool result: the workspace copy first,
+ * then the durable blob mirror (restored into the workspace on a hit).
+ * Returns null when neither has it.
+ */
+export const loadToolResult = async (
+  workspace: AgentWorkspace,
+  toolCallId: string,
+  opts?: { store?: ToolResultStore; agentId?: string },
+): Promise<string | null> => {
+  try {
+    return await workspace.readFile(toolResultPath(toolCallId));
+  } catch {
+    if (!opts?.store || !opts.agentId) return null;
+    const restored = await opts.store.get(opts.agentId, toolCallId);
+    if (restored === null) return null;
+    try {
+      await workspace.writeFile(toolResultPath(toolCallId), restored);
+    } catch {
+      // Restore-to-cache is best-effort.
+    }
+    return restored;
   }
 };
 
@@ -167,24 +203,13 @@ export const rehydrateRecentToolResults = async (
     const toolCallId = (message as { toolCallId?: string }).toolCallId;
     if (!toolCallId) continue;
 
-    let fullText: string;
-    try {
-      fullText = await workspace.readFile(toolResultPath(toolCallId));
-    } catch {
-      // Local miss: either the result was never offloaded (already small), or
-      // the workspace copy is gone (ephemeral workspace after a volume-free
-      // restart). Fall back to the durable blob copy when configured, and
-      // restore it locally so a later `read_file` on the same path also hits.
-      if (!store || !agentId) continue;
-      const restored = await store.get(agentId, toolCallId);
-      if (restored === null) continue;
-      fullText = restored;
-      try {
-        await workspace.writeFile(toolResultPath(toolCallId), restored);
-      } catch {
-        // Restore-to-cache is best-effort; we still expand from `restored`.
-      }
-    }
+    // A miss means the result was never offloaded (already small) or both the
+    // workspace copy and the durable mirror are gone.
+    const fullText = await loadToolResult(workspace, toolCallId, {
+      ...(store ? { store } : {}),
+      ...(agentId ? { agentId } : {}),
+    });
+    if (fullText === null) continue;
 
     const currentChars = message.content.reduce(
       (sum, item) => (item.type === 'text' ? sum + item.text.length : sum),
@@ -199,7 +224,7 @@ export const rehydrateRecentToolResults = async (
     const tailChars = budget - headChars;
     const preview = createHeadTailPreview(fullText, headChars, tailChars);
     const footer = fullText.length > preview.length
-      ? `\n\n[Recent tool result — showing ~${budget.toLocaleString()} of ${fullText.length.toLocaleString()} chars; full text at workspace/${toolResultPath(toolCallId)}, fetchable via read_file.]`
+      ? `\n\n${truncationNotice(toolCallId, fullText.length, budget)}`
       : '';
     const text = preview + footer;
 

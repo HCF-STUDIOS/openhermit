@@ -9,6 +9,7 @@ import { endTurnTrace } from '../langfuse.js';
 import { createIntrospectionTools } from './tools.js';
 import { INTROSPECTION_SYSTEM_PROMPT, buildIntrospectionUserMessage } from './prompt.js';
 import { serializeDetails } from '../agent-runner/message-utils.js';
+import { resolveModel } from '../agent-runner/model-utils.js';
 import type { AgentSecurity } from '../core/index.js';
 import type { ToolContext } from '../tools/shared.js';
 
@@ -50,6 +51,28 @@ export const resolveIntrospectionConfig = (config: AgentConfig): IntrospectionCo
   ...DEFAULT_INTROSPECTION_CONFIG,
   ...(config.memory.introspection ?? {}),
 });
+
+/**
+ * Agent config for the introspection side-agent. `introspection.model`, when
+ * set, swaps the model id on the agent's own provider (same credentials,
+ * base_url and api), so a cheaper sibling model can do memory upkeep.
+ * The main model's `max_tokens` was sized for that model, so it is clamped to
+ * the override's own output limit when the registry knows it.
+ */
+export const resolveIntrospectionAgentConfig = (config: AgentConfig): AgentConfig => {
+  const override = resolveIntrospectionConfig(config).model?.trim();
+  if (!override || override === config.model.model) return config;
+  const swapped: AgentConfig = { ...config, model: { ...config.model, model: override } };
+  // Resolve without the inherited limit so `maxTokens` is the override's own.
+  const ownLimit = resolveModel({
+    ...swapped,
+    model: { ...swapped.model, max_tokens: undefined as unknown as number },
+  }).maxTokens;
+  if (typeof ownLimit === 'number' && ownLimit > 0 && ownLimit < config.model.max_tokens) {
+    swapped.model.max_tokens = ownLimit;
+  }
+  return swapped;
+};
 
 export async function runIntrospection(input: IntrospectionInput): Promise<IntrospectionResult> {
   const introspectionConfig = resolveIntrospectionConfig(input.config);
@@ -116,7 +139,7 @@ export async function runIntrospection(input: IntrospectionInput): Promise<Intro
 
     // Create introspection agent
     const agent = await input.createAgent({
-      config: input.config,
+      config: resolveIntrospectionAgentConfig(input.config),
       agentSessionId: `${input.sessionId}:introspection`,
       contextSessionId: input.sessionId,
       extraSystemPrompt: INTROSPECTION_SYSTEM_PROMPT,

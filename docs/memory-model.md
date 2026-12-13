@@ -73,6 +73,8 @@ Config:
 }
 ```
 
+`introspection.model` (default `null`) runs introspection on a different model id from the agent's own provider — same API key, `base_url` and `api` — e.g. a cheaper sibling of the main model. `null` uses the main model.
+
 ## Compaction
 
 Compaction is separate from introspection. It reduces model context when history grows too large, preserving recent continuity and summarized older context. It does not decide what belongs in long-term memory.

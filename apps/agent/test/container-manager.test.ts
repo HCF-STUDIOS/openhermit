@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import {
   OpenHermitError,
@@ -10,6 +13,7 @@ import {
 import {
   type DockerCommandResult,
   type DockerRunner,
+  DockerCliRunner,
   DockerContainerManager,
 } from '../src/core/index.js';
 import { createWorkspaceFixture } from './helpers.js';
@@ -164,4 +168,17 @@ test('ensureWorkspaceContainer surfaces docker failures', async (t) => {
       return true;
     },
   );
+});
+
+test('DockerCliRunner never spawns for an already-aborted signal', async () => {
+  const marker = join(mkdtempSync(join(tmpdir(), 'docker-runner-')), 'spawned');
+  // `touch` stands in for the docker binary: if it ran, the marker exists.
+  const runner = new DockerCliRunner('touch');
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(runner.run([marker], undefined, controller.signal), /aborted/);
+  assert.equal(existsSync(marker), false);
+
+  await runner.run([marker]);
+  assert.equal(existsSync(marker), true);
 });
