@@ -2,12 +2,13 @@
 
 A **sandbox** is the execution environment an agent uses to run shell commands and host its workspace files. Each agent has zero or more sandboxes, each persisted as a row in the `sandboxes` table; the runtime constructs an `ExecBackend` from each row when the agent starts.
 
-Four backend types are supported:
+Five backend types are supported:
 
 - `docker` — runs commands inside a per-agent Docker container managed by the gateway.
 - `e2b` — runs commands inside an [E2B](https://e2b.dev) cloud sandbox.
 - `daytona` — runs commands inside a [Daytona](https://www.daytona.io) cloud sandbox.
 - `tenki` — runs commands inside a [Tenki](https://tenki.cloud) cloud sandbox.
+- `floo` — runs commands inside a [Floo](https://getfloo.com) cloud sandbox.
 
 ## Sandbox Row
 
@@ -18,7 +19,7 @@ Each sandbox row carries:
 | `id` | UUID |
 | `agent_id` | Owning agent |
 | `alias` | Per-agent unique name. The default alias is `default`. |
-| `type` | `docker` / `e2b` / `daytona` / `tenki` |
+| `type` | `docker` / `e2b` / `daytona` / `tenki` / `floo` |
 | `config` | Type-specific config blob (see below) |
 | `status` | Lifecycle state: `pending` → `provisioned` → `deleted` (soft delete) |
 | `external_id` | Backend-assigned identifier (container name, e2b sandbox id, etc.) |
@@ -35,7 +36,7 @@ A row starts at `pending` and flips to `provisioned` the first time the backend'
 > the gateway process user, with no isolation) has been **removed**. It granted
 > unsandboxed shell access to the production host and was abused to read gateway
 > secrets. Agents must use an isolated backend (`docker` / `e2b` / `daytona` /
-> `tenki`); there is no implicit fallback — an agent with no configured sandbox
+> `tenki` / `floo`); there is no implicit fallback — an agent with no configured sandbox
 > has no exec environment.
 
 ### `docker`
@@ -96,6 +97,22 @@ Requires `DAYTONA_API_KEY`. Pass `snapshot` (snapshot id) or `image` (mutually e
 Requires `TENKI_API_KEY` (or `TENKI_AUTH_TOKEN`). The backend uses Tenki SDK 1.4 or newer and works in `/home/tenki` by default. Set `workspace_id` when selecting a workspace explicitly.
 
 `timeout_ms` is the guest-enforced per-command budget, defaulting to five minutes. Timed-out commands return exit code 137 and a timeout diagnostic while preserving partial stdout and stderr. A stalled transport is aborted after an additional five-second grace period; when no result arrives, partial output is unavailable. `shutdown()` pauses the sandbox; `ensure()` reconnects and resumes it using persisted runtime state.
+
+### `floo`
+
+```json
+{
+  "type": "floo",
+  "config": {
+    "image": "ubuntu:24.04",
+    "username": "root",
+    "agent_home": "/root",
+    "timeout_ms": 300000
+  }
+}
+```
+
+Requires `FLOO_KEY` (or `FLOO_API_KEY`) in the gateway environment; set `FLOO_ORG_ID` when the key belongs to a person rather than one org. A sandbox's files live in a workspace that needs no machine, and a micro-VM attaches while a command runs, so file operations work without booting anything. `image` is a registry tag the sandbox disk starts from (the first sandbox on an image builds it, which can take minutes); `app_name` selects the Floo app the sandbox is created under (default `openhermit`, created if missing). Sandboxes are persistent: `shutdown()` pauses one and `ensure()` resumes the same sandbox id across gateway restarts. A persistent sandbox lives at most a day, after which `ensure()` creates a fresh one. `timeout_ms` is the per-command budget, defaulting to five minutes; timed-out commands return exit code 137 with partial output preserved.
 
 ## Sandbox Presets
 
@@ -170,7 +187,7 @@ Stop policy:
 - `idle`    — `shutdown()` runs after `idle_timeout_minutes` of inactivity
 - `session` — `shutdown()` runs when the session ends
 
-Soft-deleting a sandbox row (via DELETE) does **not** automatically tear down the remote resource for `e2b` / `daytona`; clean those up explicitly through the respective provider if you want to reclaim the cloud sandbox immediately.
+Soft-deleting a sandbox row (via DELETE) does **not** automatically tear down the remote resource for `e2b` / `daytona` / `floo`; clean those up explicitly through the respective provider if you want to reclaim the cloud sandbox immediately.
 
 ## Security Policy
 

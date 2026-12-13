@@ -98,11 +98,24 @@ const TenkiBackendSchema = z.object({
   base_url: z.string().url().optional(),
 });
 
+const FlooBackendSchema = z.object({
+  id: z.string().optional(),
+  type: z.literal('floo'),
+  label: z.string().optional(),
+  app_name: z.string().min(1).optional(),
+  image: z.string().min(1).optional(),
+  username: z.string().optional(),
+  agent_home: z.string().optional(),
+  timeout_ms: z.number().int().positive().optional(),
+  api_url: z.string().url().optional(),
+});
+
 const ExecBackendConfigSchema = z.discriminatedUnion('type', [
   DockerBackendSchema,
   E2BBackendSchema,
   DaytonaBackendSchema,
   TenkiBackendSchema,
+  FlooBackendSchema,
 ]);
 
 const ExecConfigSchema = z.object({
