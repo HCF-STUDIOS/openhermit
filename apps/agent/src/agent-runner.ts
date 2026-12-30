@@ -3049,6 +3049,9 @@ export class AgentRunner implements SessionRuntime {
     // When tools are provided directly (introspection, compaction), skip toolset creation
     let toolsets: Toolset[];
     let tools: any[];
+    // Skill paths and exec descriptions are built before on-demand startup.
+    // An unavailable optional backend must not block a chat-only turn.
+    if (!input.tools) await Promise.allSettled(execManager.list().map((backend) => backend.prepareHome?.()));
     // Load skill index (DB-enabled + workspace-scanned)
     const skills = input.tools
       ? []

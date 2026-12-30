@@ -63,11 +63,15 @@ export const createSandboxExecTool = (
     }
 
     const backend = context.execBackendManager.get(args.alias);
+    if (backend.prepareHome) {
+      throwIfAborted(signal, 'before the command started');
+      await raceAbort(backend.prepareHome(), signal);
+    }
     // Resolve the cwd once (relative → under agent home, `..`/`.` collapsed)
     // and use that same value for policy, approval and execution, so the
     // directory that was authorized is the directory the command runs in.
     const cwd = args.cwd === undefined
-      ? undefined
+      ? (backend.prepareHome ? backend.agentHome : undefined)
       : posix.resolve(backend.agentHome, args.cwd);
 
     if (context.policyStore && context.agentId) {
