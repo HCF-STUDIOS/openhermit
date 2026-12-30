@@ -51,6 +51,8 @@ export interface ExecBackend {
   readonly username: string;
   /** Path that maps to the agent's workspace inside the exec env. */
   readonly agentHome: string;
+  /** Resolve a remote workspace path for tool descriptions without starting a VM. */
+  prepareHome?(): Promise<void>;
   /** Idempotent setup (start container, etc.). */
   ensure(): Promise<void>;
   /** Execute a shell command and return the result. */

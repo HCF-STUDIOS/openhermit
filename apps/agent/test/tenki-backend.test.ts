@@ -26,6 +26,53 @@ test('Tenki filesystem paths translate from absolute agent paths to SDK-relative
   assert.throws(() => toTenkiFsPath('/home/tenki', '/tmp/probe.txt'), ValidationError);
 });
 
+test('Tenki uses the connected image for commands, saved cwd and file paths', async () => {
+  for (const [baseImageId, user, override, resume] of [
+    ['sandbox', 'tenki', undefined, false],
+    ['sandbox-v2', 'sandbox', undefined, false],
+    ['sandbox-v2', 'sandbox', undefined, true],
+    ['sandbox-v2', 'sandbox', '/custom', false],
+  ] as const) {
+    const home = override ?? `/home/${user}`;
+    const session = {
+      id: 'session-1', state: 'RUNNING', baseImageId,
+      run: (_argv: string[], options: { cwd: string }) =>
+        processHandle(Promise.resolve({ exitCode: 0, stdout: bytes(options.cwd), stderr: bytes('') })),
+      readFile: async (file: string) => bytes(file),
+    };
+    let state: Record<string, unknown> = resume ? { tenki: { sessionId: session.id, cwd: '/home/tenki' } } : {};
+    const backend = new TenkiExecBackend(
+      { type: 'tenki', ...(override ? { agent_home: override } : {}) },
+      { ...context, getRuntimeState: async () => state, setRuntimeState: async (next) => { state = next; } },
+      (resume ? { get: async () => session } : { createAndWait: async () => session }) as never,
+    );
+    if (resume) {
+      await backend.prepareHome();
+      assert.equal(backend.agentHome, home);
+    } else {
+      // A file operation can be the first request that starts the sandbox.
+      assert.equal((await backend.files.read(`${home}/probe.txt`)).data.toString(), 'probe.txt');
+    }
+    assert.equal((await backend.exec('pwd')).stdout, home);
+    assert.equal(backend.agentHome, home);
+    assert.equal(backend.username, user);
+    assert.equal((state['tenki'] as { cwd: string }).cwd, home);
+    assert.equal((await backend.files.read(`${home}/probe.txt`)).data.toString(), 'probe.txt');
+  }
+});
+
+test('Tenki resolves the workspace before tools advertise paths without creating a VM', async () => {
+  const backend = new TenkiExecBackend(
+    { type: 'tenki', workspace_id: 'workspace-test' }, context,
+    { getBaseImageDefaults: async (workspaceId: string) => {
+      assert.equal(workspaceId, 'workspace-test');
+      return { workdir: '/home/sandbox', user: 'sandbox' };
+    } } as never,
+  );
+  await backend.prepareHome();
+  assert.equal(backend.agentHome, '/home/sandbox');
+});
+
 test('Tenki exec preserves normal non-zero command results', async () => {
   let createOptions: Record<string, unknown> | undefined;
   const session = {

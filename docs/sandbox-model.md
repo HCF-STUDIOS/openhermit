@@ -7,7 +7,7 @@ Four backend types are supported:
 - `docker` — runs commands inside a per-agent Docker container managed by the gateway.
 - `e2b` — runs commands inside an [E2B](https://e2b.dev) cloud sandbox.
 - `daytona` — runs commands inside a [Daytona](https://www.daytona.io) cloud sandbox.
-- `tenki` — runs commands inside a [Tenki](https://tenki.cloud) cloud sandbox.
+- `tenki` — runs commands inside a [Luxor Agent Cloud](https://luxor.ai) cloud sandbox.
 
 ## Sandbox Row
 
@@ -93,7 +93,9 @@ Requires `DAYTONA_API_KEY`. Pass `snapshot` (snapshot id) or `image` (mutually e
 }
 ```
 
-Requires `TENKI_API_KEY` (or `TENKI_AUTH_TOKEN`). The backend uses Tenki SDK 1.4 or newer and works in `/home/tenki` by default. Set `workspace_id` when selecting a workspace explicitly.
+Set `LUXOR_API_KEY` or `LUXOR_AUTH_TOKEN`. SDK 1.15 or newer also accepts `TENKI_API_KEY` and `TENKI_AUTH_TOKEN`, and supports both `lx_` and `tk_` keys. The default API endpoint is `https://api.luxor.ai`.
+
+Leave `agent_home` unset to follow the sandbox image: `/home/tenki` on v1, `/home/sandbox` on v2. An explicit `agent_home` takes precedence. Set `workspace_id` when selecting a workspace explicitly.
 
 `timeout_ms` is the guest-enforced per-command budget, defaulting to five minutes. Timed-out commands return exit code 137 and a timeout diagnostic while preserving partial stdout and stderr. A stalled transport is aborted after an additional five-second grace period; when no result arrives, partial output is unavailable. `shutdown()` pauses the sandbox; `ensure()` reconnects and resumes it using persisted runtime state.
 

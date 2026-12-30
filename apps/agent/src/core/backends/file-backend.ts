@@ -576,7 +576,7 @@ export class TenkiFileBackend implements FileBackend {
   ensureSession: (() => Promise<void>) | null = null;
   invalidate: (() => void) | null = null;
 
-  constructor(private readonly agentHome = '/home/tenki') {}
+  constructor(public agentHome = '/home/tenki') {}
 
   private get session(): import('@tenkicloud/sandbox').Session {
     const s = this.getSession?.() ?? null;
@@ -609,14 +609,14 @@ export class TenkiFileBackend implements FileBackend {
   }
 
   async read(filePath: string): Promise<FileReadResult> {
-    const sdkPath = toTenkiFsPath(this.agentHome, filePath);
     await this.ready();
+    const sdkPath = toTenkiFsPath(this.agentHome, filePath);
     return this.withInvalidate(async () => ({ data: Buffer.from(await this.session.readFile(sdkPath)) }));
   }
 
   async write(filePath: string, data: Buffer, mode: FileWriteMode): Promise<void> {
-    const sdkPath = toTenkiFsPath(this.agentHome, filePath);
     await this.ready();
+    const sdkPath = toTenkiFsPath(this.agentHome, filePath);
     await this.withInvalidate(async () => {
       await ensureTenkiDirectories(this.session, [path.posix.dirname(filePath)]);
       if (mode === 'append') {
@@ -649,8 +649,8 @@ export class TenkiFileBackend implements FileBackend {
   }
 
   async list(dirPath: string): Promise<DirEntry[]> {
-    const sdkPath = toTenkiFsPath(this.agentHome, dirPath);
     await this.ready();
+    const sdkPath = toTenkiFsPath(this.agentHome, dirPath);
     const entries = await this.withInvalidate(() => this.session.list(sdkPath, { includeHidden: true }));
     return entries.map((e) => ({
       name: path.posix.basename(e.path),
@@ -660,8 +660,8 @@ export class TenkiFileBackend implements FileBackend {
   }
 
   async stat(filePath: string): Promise<FileStat | null> {
-    const sdkPath = toTenkiFsPath(this.agentHome, filePath);
     await this.ready();
+    const sdkPath = toTenkiFsPath(this.agentHome, filePath);
     return this.statOrNull(sdkPath);
   }
 
@@ -681,8 +681,8 @@ export class TenkiFileBackend implements FileBackend {
   }
 
   async delete(filePath: string): Promise<void> {
-    const sdkPath = toTenkiFsPath(this.agentHome, filePath);
     await this.ready();
+    const sdkPath = toTenkiFsPath(this.agentHome, filePath);
     await this.withInvalidate(async () => {
       const info = await this.session.stat(sdkPath);
       if (info.isDir) {

@@ -2,8 +2,6 @@ import { readdir, readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
-import { ValidationError } from '@openhermit/shared';
-
 import type { ExecBackend, ExecOpts, ExecResult, SyncSkillEntry, BackendFactoryContext, TenkiExecBackendConfig } from '../exec-backend.js';
 import { ensureTenkiDirectories, TenkiFileBackend, toTenkiFsPath } from './file-backend.js';
 import {
@@ -22,8 +20,6 @@ import {
 const TENKI_LEGACY_PENDING_SKILLS_KEY = 'tenki_pending_skills';
 import { registerExecBackend } from '../exec-backend.js';
 
-const TENKI_DEFAULT_USERNAME = 'tenki';
-const TENKI_DEFAULT_AGENT_HOME = '/home/tenki';
 const TENKI_DEFAULT_TIMEOUT_MS = 300_000;
 const TENKI_TIMEOUT_GRACE_MS = 5_000;
 const TENKI_DEFAULT_CREATE_TIMEOUT_MS = 180_000;
@@ -61,8 +57,10 @@ export class TenkiExecBackend implements ExecBackend {
   readonly id: string;
   readonly type = 'tenki';
   readonly label: string;
-  readonly username: string;
-  readonly agentHome: string;
+  private readonly configuredHome: string | undefined;
+  private guestUser?: string;
+  get username(): string { return this.guestUser ?? 'tenki'; }
+  get agentHome(): string { return this.files.agentHome; }
   readonly files: TenkiFileBackend;
   /** Runner-supplied hook fired after a real connect/create (see ExecBackend). */
   onEnsured: ((info: { fresh: boolean }) => Promise<void>) | null = null;
@@ -84,8 +82,7 @@ export class TenkiExecBackend implements ExecBackend {
   ) {
     this.id = config.id ?? 'tenki';
     this.label = config.label ?? 'Tenki';
-    this.username = TENKI_DEFAULT_USERNAME;
-    this.agentHome = config.agent_home ?? TENKI_DEFAULT_AGENT_HOME;
+    this.configuredHome = config.agent_home;
     this.workspaceId = config.workspace_id;
     this.cpuCores = config.cpu_cores ?? TENKI_DEFAULT_CPU_CORES;
     this.memoryMb = config.memory_mb ?? TENKI_DEFAULT_MEMORY_MB;
@@ -94,7 +91,7 @@ export class TenkiExecBackend implements ExecBackend {
     this.baseUrl = config.base_url;
     this.client = client ?? null;
 
-    this.files = new TenkiFileBackend(this.agentHome);
+    this.files = new TenkiFileBackend(this.configuredHome);
     this.files.getSession = () => this.session;
     this.files.ensureSession = () => this.ensure();
     this.files.invalidate = () => { this.session = null; };
@@ -102,18 +99,45 @@ export class TenkiExecBackend implements ExecBackend {
 
   private async getClient(): Promise<import('@tenkicloud/sandbox').TenkiSandbox> {
     if (this.client) return this.client;
-    const apiKey = process.env['TENKI_API_KEY'] ?? process.env['TENKI_AUTH_TOKEN'];
-    if (!apiKey) {
-      throw new ValidationError(
-        'TENKI_API_KEY environment variable is not set. Add it to ~/.openhermit/gateway/.env to use the tenki backend.',
-      );
-    }
     const { TenkiSandbox } = await import('@tenkicloud/sandbox');
     this.client = new TenkiSandbox({
-      authToken: apiKey,
       ...(this.baseUrl ? { baseUrl: this.baseUrl } : {}),
     });
     return this.client;
+  }
+
+  private async findSession(id: string): Promise<import('@tenkicloud/sandbox').Session | null> {
+    const client = await this.getClient();
+    try {
+      const session = await client.get(id);
+      return session.state === 'TERMINATED' || session.state === 'USER_SHUTDOWN' ? null : session;
+    } catch (error) {
+      const { SessionExpiredError, SessionNotFoundError, SessionTerminatedError } = await import('@tenkicloud/sandbox');
+      if (error instanceof SessionExpiredError || error instanceof SessionNotFoundError || error instanceof SessionTerminatedError) return null;
+      throw error;
+    }
+  }
+
+  async prepareHome(): Promise<void> {
+    if (this.configuredHome || this.guestUser) return;
+    const persisted = await this.loadState();
+    // A saved cwd can be stale. Look up the image without resuming the VM.
+    const existing = persisted?.sessionId ? await this.findSession(persisted.sessionId) : null;
+    if (existing) {
+      if (!this.session) this.useSessionHome(existing);
+      return;
+    }
+    const client = await this.getClient();
+    const defaults = await client.getBaseImageDefaults(this.workspaceId);
+    if (!this.session) {
+      this.guestUser = defaults.user;
+      this.files.agentHome = defaults.workdir;
+    }
+  }
+
+  private useSessionHome(session: import('@tenkicloud/sandbox').Session): void {
+    this.guestUser = session.baseImageId === 'sandbox-v2' ? 'sandbox' : 'tenki';
+    this.files.agentHome = this.configuredHome ?? `/home/${this.guestUser}`;
   }
 
   async ensure(): Promise<void> {
@@ -157,22 +181,13 @@ export class TenkiExecBackend implements ExecBackend {
 
     const persisted = await this.loadState();
     if (persisted?.sessionId) {
-      let session: import('@tenkicloud/sandbox').Session | null = null;
-      try {
-        session = await client.get(persisted.sessionId);
-      } catch (error) {
-        const { SessionExpiredError, SessionNotFoundError, SessionTerminatedError } = await import('@tenkicloud/sandbox');
-        if (!(error instanceof SessionExpiredError) &&
-            !(error instanceof SessionNotFoundError) &&
-            !(error instanceof SessionTerminatedError)) {
-          throw error;
-        }
-      }
-      if (session && session.state !== 'TERMINATED' && session.state !== 'USER_SHUTDOWN') {
+      const session = await this.findSession(persisted.sessionId);
+      if (session) {
         await this.readySession(session);
+        this.useSessionHome(session);
         this.session = session;
         try {
-          await this.saveState({ ...persisted, updatedAt: new Date().toISOString(), state: 'active' });
+          await this.saveState({ ...persisted, cwd: this.agentHome, updatedAt: new Date().toISOString(), state: 'active' });
           await this.context.markActive?.({ externalId: session.id, lastSeenAt: new Date().toISOString() });
           await this.reconcileSystemSkills(false);
           return 'resumed';
@@ -192,6 +207,7 @@ export class TenkiExecBackend implements ExecBackend {
       metadata: { agentId: this.context.agentId },
       timeoutMs: TENKI_DEFAULT_CREATE_TIMEOUT_MS,
     });
+    this.useSessionHome(session);
     this.session = session;
     try {
       await this.saveState({

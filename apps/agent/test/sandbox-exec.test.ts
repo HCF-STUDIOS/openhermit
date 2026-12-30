@@ -127,6 +127,25 @@ test('exec authorizes and runs the same normalized cwd', async () => {
   assert.equal(rec.lastOpts?.cwd, '/home/agent/work/proj');
 });
 
+test('exec checks a remote home before starting a sandbox or choosing the default cwd', async () => {
+  const rec: Recorder = { ensured: 0, lastCommand: undefined, lastOpts: undefined };
+  const backend = makeBackend(rec);
+  backend.prepareHome = async () => { Object.assign(backend, { agentHome: '/home/sandbox' }); };
+  const ctx = makeContext(rec, {
+    execBackendManager: new ExecBackendManager([backend]),
+    agentId: 'agent-c',
+    policyStore: { list: async () => [{
+      effect: 'deny', grants: [{ type: 'any' }],
+      scope: { sandbox: 'default', command: '*', cwd: '/home/sandbox/private' },
+    }] } as never,
+  });
+  const tool = createSandboxExecTool(ctx);
+  await assert.rejects(() => tool.execute('tc-1', { command: 'ls', cwd: 'private' }), /Access denied/);
+  assert.equal(rec.ensured, 0);
+  await tool.execute('tc-2', { command: 'pwd' });
+  assert.equal(rec.lastOpts?.cwd, '/home/sandbox');
+});
+
 test('exec forwards the abort signal to the backend and stops waiting when it fires', async () => {
   let seenSignal: AbortSignal | undefined;
   const rec: Recorder = { ensured: 0, lastCommand: undefined, lastOpts: undefined };
