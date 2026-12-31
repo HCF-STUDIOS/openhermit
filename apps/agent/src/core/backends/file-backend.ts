@@ -695,3 +695,135 @@ export class TenkiFileBackend implements FileBackend {
     });
   }
 }
+
+// ── KookaboxFileBackend ──────────────────────────────────────────────────
+
+type KookaboxBox = import('kookabox').Box;
+
+export const isKookaboxNotFound = (error: unknown): boolean =>
+  error instanceof Error && error.name === 'KookaBoxError' &&
+  (error as Error & { code?: string }).code === 'not_found';
+
+const kookaboxQuote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * Bytes go through the KookaBox files API, everything else through short
+ * commands. `box.get()` connects first when needed.
+ */
+export class KookaboxFileBackend implements FileBackend {
+  constructor(
+    private readonly box: { get: () => Promise<KookaboxBox>; invalidate: () => void },
+  ) {}
+
+  /** Runs `operation`; when the call itself fails, the next one reconnects. */
+  private async withBox<T>(operation: (box: KookaboxBox) => Promise<T>): Promise<T> {
+    const box = await this.box.get();
+    try {
+      return await operation(box);
+    } catch (error) {
+      if (!(error instanceof ValidationError) && !(error instanceof NotFoundError)) {
+        this.box.invalidate();
+      }
+      throw error;
+    }
+  }
+
+  /** `$1` in the script is the path. Exit code 3 means that it does not exist. */
+  private async script(box: KookaboxBox, filePath: string, body: string): Promise<string> {
+    const result = await box.run(
+      `set -- ${kookaboxQuote(filePath)}\n[ -e "$1" ] || [ -L "$1" ] || exit 3\n${body}`,
+      { cwd: '/' },
+    );
+    if (result.exitCode === 3) throw new NotFoundError(`No such file or directory: ${filePath}`);
+    if (result.exitCode === 4) throw new ValidationError(`${result.stderr.trim()}: ${filePath}`);
+    if (result.exitCode !== 0) {
+      throw new ValidationError(result.stderr.trim() || `File command failed: ${filePath}`);
+    }
+    return result.stdout;
+  }
+
+  async read(filePath: string): Promise<FileReadResult> {
+    const target = requireAbsolutePath(filePath);
+    return this.withBox(async (box) => {
+      try {
+        return { data: Buffer.from(await box.files.readBytes(target)) };
+      } catch (error) {
+        if (!isKookaboxNotFound(error)) throw error;
+        // The API says not_found for a missing box too; refresh() then throws.
+        await box.refresh();
+        throw new NotFoundError(`No such file or directory: ${target}`);
+      }
+    });
+  }
+
+  async write(filePath: string, data: Buffer, mode: FileWriteMode): Promise<void> {
+    const target = requireAbsolutePath(filePath);
+    await this.withBox(async (box) => {
+      if (mode === 'overwrite') {
+        await box.files.write(target, data);
+        return;
+      }
+      // Upload next to the target, then append or link it in one step.
+      const staged = `${path.posix.dirname(target)}/.openhermit-${randomUUID()}`;
+      await box.files.write(staged, data);
+      const [from, to] = [kookaboxQuote(staged), kookaboxQuote(target)];
+      const action = mode === 'append'
+        ? `cat ${from} >> ${to}`
+        : `ln ${from} ${to} 2>/dev/null || { [ -e ${to} ] && exit 73; exit 74; }`;
+      const result = await box.run(`trap 'rm -f '${kookaboxQuote(from)} EXIT\n${action}`, { cwd: '/' });
+      if (result.exitCode === 73) {
+        throw new ValidationError(`File already exists (mode=create): ${target}`);
+      }
+      if (result.exitCode !== 0) {
+        throw new ValidationError(`KookaBox ${mode} failed for ${target}: ${result.stderr.trim()}`);
+      }
+    });
+  }
+
+  async list(dirPath: string): Promise<DirEntry[]> {
+    const target = requireAbsolutePath(dirPath);
+    const out = await this.withBox((box) => this.script(
+      box, target,
+      `[ -d "$1" ] || { echo 'Not a directory' >&2; exit 4; }\n` +
+      `find "$1/." -mindepth 1 -maxdepth 1 -printf '%Y\\0%s\\0%f\\0'`,
+    ));
+    const fields = out.split('\0');
+    const entries: DirEntry[] = [];
+    for (let i = 0; i + 3 <= fields.length; i += 3) {
+      const type = kookaboxType(fields[i]!);
+      entries.push({ name: fields[i + 2]!, type, ...(type === 'file' ? { size: Number(fields[i + 1]) } : {}) });
+    }
+    return entries;
+  }
+
+  async stat(filePath: string): Promise<FileStat | null> {
+    const target = requireAbsolutePath(filePath);
+    try {
+      const out = await this.withBox((box) => this.script(
+        box, target, `find -L "$1" -maxdepth 0 -printf '%y\\0%s\\0%T@'`,
+      ));
+      const [type, size, modified] = out.split('\0') as [string, string, string];
+      return {
+        type: kookaboxType(type),
+        size: Number(size),
+        mtime: new Date(Number(modified) * 1000).toISOString(),
+      };
+    } catch (error) {
+      if (error instanceof NotFoundError) return null;
+      throw error;
+    }
+  }
+
+  async delete(filePath: string): Promise<void> {
+    const target = requireAbsolutePath(filePath);
+    await this.withBox((box) => this.script(
+      box, target,
+      `if [ -d "$1" ] && [ ! -L "$1" ]; then ` +
+      `echo 'Refusing to delete a directory (file_delete is single-file only)' >&2; exit 4; fi\n` +
+      `rm -- "$1"`,
+    ));
+  }
+}
+
+const kookaboxType = (letter: string): FileStat['type'] =>
+  letter === 'f' ? 'file' : letter === 'd' ? 'directory' : 'other';

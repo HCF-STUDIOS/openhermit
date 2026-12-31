@@ -85,6 +85,22 @@ test('AgentSecurity accepts Tenki backend config', async (t) => {
   assert.equal(parsed.exec?.backends[0]?.type, 'tenki');
 });
 
+test('AgentSecurity accepts KookaBox backend config', async (t) => {
+  const { security } = await createSecurityFixture(t);
+  const config = await security.readRawConfig();
+
+  await security.writeConfig({
+    ...config,
+    exec: {
+      backends: [{ type: 'kookabox', isolation: 'microvm', cpu: 1, memory_mb: 1024, sleep_after_seconds: 900 }],
+      default_backend: 'kookabox',
+    },
+  });
+
+  const parsed = await security.readConfig();
+  assert.equal(parsed.exec?.backends[0]?.type, 'kookabox');
+});
+
 test('AgentSecurity readConfig fails clearly when DB has no config', async (t) => {
   const { security } = await createSecurityFixture(t, { skipConfig: true });
   await assert.rejects(

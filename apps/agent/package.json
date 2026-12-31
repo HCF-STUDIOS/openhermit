@@ -76,6 +76,7 @@
     "defuddle": "^0.11.0",
     "e2b": "^2.19.4",
     "jsdom": "^24.0.0",
+    "kookabox": "^0.2.10",
     "magic-bytes.js": "^1.13.0",
     "mime-types": "^3.0.2",
     "prom-client": "^15.1.3",

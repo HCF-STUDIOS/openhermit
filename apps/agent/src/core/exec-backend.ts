@@ -132,11 +132,26 @@ export interface TenkiExecBackendConfig {
   base_url?: string;
 }
 
+export interface KookaboxExecBackendConfig {
+  id?: string;
+  type: 'kookabox';
+  label?: string;
+  image?: string;
+  isolation?: 'gvisor' | 'microvm';
+  cpu?: number;
+  memory_mb?: number;
+  disk_mb?: number;
+  sleep_after_seconds?: number;
+  agent_home?: string;
+  timeout_ms?: number;
+}
+
 export type ExecBackendConfig =
   | DockerExecBackendConfig
   | E2BExecBackendConfig
   | DaytonaExecBackendConfig
-  | TenkiExecBackendConfig;
+  | TenkiExecBackendConfig
+  | KookaboxExecBackendConfig;
 
 export interface ExecConfig {
   backends: ExecBackendConfig[];
