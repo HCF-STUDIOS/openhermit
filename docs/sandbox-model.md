@@ -2,12 +2,13 @@
 
 A **sandbox** is the execution environment an agent uses to run shell commands and host its workspace files. Each agent has zero or more sandboxes, each persisted as a row in the `sandboxes` table; the runtime constructs an `ExecBackend` from each row when the agent starts.
 
-Four backend types are supported:
+Five backend types are supported:
 
 - `docker` — runs commands inside a per-agent Docker container managed by the gateway.
 - `e2b` — runs commands inside an [E2B](https://e2b.dev) cloud sandbox.
 - `daytona` — runs commands inside a [Daytona](https://www.daytona.io) cloud sandbox.
 - `tenki` — runs commands inside a [Tenki](https://tenki.cloud) cloud sandbox.
+- `kookabox` — runs commands inside a [KookaBox](https://kookabox.dev) cloud sandbox.
 
 ## Sandbox Row
 
@@ -18,7 +19,7 @@ Each sandbox row carries:
 | `id` | UUID |
 | `agent_id` | Owning agent |
 | `alias` | Per-agent unique name. The default alias is `default`. |
-| `type` | `docker` / `e2b` / `daytona` / `tenki` |
+| `type` | `docker` / `e2b` / `daytona` / `tenki` / `kookabox` |
 | `config` | Type-specific config blob (see below) |
 | `status` | Lifecycle state: `pending` → `provisioned` → `deleted` (soft delete) |
 | `external_id` | Backend-assigned identifier (container name, e2b sandbox id, etc.) |
@@ -35,7 +36,7 @@ A row starts at `pending` and flips to `provisioned` the first time the backend'
 > the gateway process user, with no isolation) has been **removed**. It granted
 > unsandboxed shell access to the production host and was abused to read gateway
 > secrets. Agents must use an isolated backend (`docker` / `e2b` / `daytona` /
-> `tenki`); there is no implicit fallback — an agent with no configured sandbox
+> `tenki` / `kookabox`); there is no implicit fallback — an agent with no configured sandbox
 > has no exec environment.
 
 ### `docker`
@@ -96,6 +97,19 @@ Requires `DAYTONA_API_KEY`. Pass `snapshot` (snapshot id) or `image` (mutually e
 Requires `TENKI_API_KEY` (or `TENKI_AUTH_TOKEN`). The backend uses Tenki SDK 1.4 or newer and works in `/home/tenki` by default. Set `workspace_id` when selecting a workspace explicitly.
 
 `timeout_ms` is the guest-enforced per-command budget, defaulting to five minutes. Timed-out commands return exit code 137 and a timeout diagnostic while preserving partial stdout and stderr. A stalled transport is aborted after an additional five-second grace period; when no result arrives, partial output is unavailable. `shutdown()` pauses the sandbox; `ensure()` reconnects and resumes it using persisted runtime state.
+
+### `kookabox`
+
+```json
+{
+  "type": "kookabox",
+  "config": { "isolation": "microvm", "memory_mb": 1024 }
+}
+```
+
+Requires `KOOKABOX_API_KEY`. Every field is optional: `image` (default `base`: Ubuntu with Node.js, Python and git), `isolation` (`gvisor`, the default, or `microvm`, where `sudo`, `apt` and Docker work), `cpu`, `memory_mb`, `disk_mb`, `sleep_after_seconds`, `agent_home` (default `/home/sandbox`) and `timeout_ms` (default five minutes, at most fifteen).
+
+A box falls asleep when nobody uses it and wakes at the next command or file call. `shutdown()` pauses it; `ensure()` resumes it using persisted runtime state. Both keep files and usually running programs. Only a box that no longer exists is replaced by a new one. Commands that run out of time return exit code 137 and keep their partial output.
 
 ## Sandbox Presets
 

@@ -58,7 +58,7 @@ DB skills take precedence over workspace-installed skills with the same name.
 
 A skill row's `path` is a `blob:` pointer, so `runner.syncSkills` unpacks the
 artifacts into a temp directory and deletes it as soon as the call returns. The
-remote backends (e2b / daytona / tenki) therefore treat `sourcePath` as
+remote backends (e2b / daytona / tenki / kookabox) therefore treat `sourcePath` as
 ephemeral and never persist it:
 
 - A sync that arrives while the sandbox is paused or cold cannot upload, so the

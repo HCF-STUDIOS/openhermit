@@ -60,7 +60,7 @@ OpenHermit builds toolsets per turn from available runtime capabilities and the 
 
 Large tool results (over 8K characters) are offloaded: the model sees a head/tail preview plus a footer naming the `tool_call_id`, and reads the rest with `tool_result_read`. The full text lives in the gateway workspace and, when configured, a durable blob mirror — not in the sandbox, so sandbox file tools cannot read it.
 
-`exec` honors the turn's abort signal: an interrupted turn stops waiting immediately. The command itself is killed on e2b and tenki; on docker the `docker exec` client is killed (the in-container process may outlive it); daytona has no kill API, so the command runs to its own timeout.
+`exec` honors the turn's abort signal: an interrupted turn stops waiting immediately. The command itself is killed on e2b, tenki and kookabox; on docker the `docker exec` client is killed (the in-container process may outlive it); daytona has no kill API, so the command runs to its own timeout.
 
 Introspection-only tools:
 

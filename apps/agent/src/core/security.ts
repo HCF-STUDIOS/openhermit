@@ -98,11 +98,26 @@ const TenkiBackendSchema = z.object({
   base_url: z.string().url().optional(),
 });
 
+const KookaboxBackendSchema = z.object({
+  id: z.string().optional(),
+  type: z.literal('kookabox'),
+  label: z.string().optional(),
+  image: z.string().min(1).optional(),
+  isolation: z.enum(['gvisor', 'microvm']).optional(),
+  cpu: z.number().positive().optional(),
+  memory_mb: z.number().int().positive().optional(),
+  disk_mb: z.number().int().positive().optional(),
+  sleep_after_seconds: z.number().int().nonnegative().optional(),
+  agent_home: z.string().optional(),
+  timeout_ms: z.number().int().positive().optional(),
+});
+
 const ExecBackendConfigSchema = z.discriminatedUnion('type', [
   DockerBackendSchema,
   E2BBackendSchema,
   DaytonaBackendSchema,
   TenkiBackendSchema,
+  KookaboxBackendSchema,
 ]);
 
 const ExecConfigSchema = z.object({
